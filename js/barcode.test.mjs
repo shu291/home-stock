@@ -2,6 +2,7 @@
 import { gs1Ok, upceToUpca, gtin14ToJan13, normalizeScan, validCode, canonCode, classify, noLookup, sourcePlan, reasonText } from './lookup-code.js';
 import { tidyName, pickRakuten, consensusName, offName, bookName, gbooksName } from './lookup-name.js';
 import { nameCandidates } from './lookup-ocr.js';
+import { makeGuard } from './barcode.js';
 import { createQueue, createCache, createLookup } from './lookup-net.js';
 
 let pass = 0, fail = 0;
@@ -301,6 +302,20 @@ ok(nameCandidates(Array.from({ length: 30 }, (_, i) => L(`商品${'ABCDEFGHIJ'[i
 { // 折り返した名前が間に注意書きを挟むときはつなげない
   const c = nameCandidates([L('濃厚ミルク', 100, 100, 500, 180), L('お使い前に必ずお読みください 注意', 100, 190, 500, 210), L('プリン', 150, 220, 400, 300)], [600, 400]);
   ok(c.every((x) => !(x.includes('濃厚ミルク') && x.includes('プリン'))), `間に除外した行があればつなげない: ${c}`);
+}
+
+// ---- 連続モードの二重読み防止(makeGuard) ----
+{
+  const g = makeGuard(1500, 3000), C = '4901234567894', t0 = 1e6;
+  ok(!g.blocked(C, t0), 'guard: 初めての番号は通す');
+  g.mark(C, t0);
+  let held = true; for (let t = 100; t <= 6000; t += 120) held = held && g.blocked(C, t0 + t);
+  ok(held, 'guard: 映り続けている間は(3秒たっても)通さない');
+  ok(!g.blocked('4900000000000', t0 + 100), 'guard: 別の番号は通す');
+  ok(!g.blocked(C, t0 + 6000 + 1500), 'guard: 1.5秒以上映らなくなり、3秒たてば、同じ番号をまた通す');
+  const h = makeGuard(1500, 3000); h.mark(C, t0);
+  ok(h.blocked(C, t0 + 1600) && !h.blocked(C, t0 + 1600 + 1500 + 1500) && !h.blocked(C, t0 + 9000), 'guard: 一度離れても、直前から3秒以内は通さない(離れて戻ると通る)');
+  const k = makeGuard(); k.mark(C, t0); ok(!k.blocked(C, t0 + 60000), 'guard: 長く映らなければ通す(フォーム中など)');
 }
 
 console.log(`${pass} passed, ${fail} failed (total ${pass + fail})`);

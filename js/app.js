@@ -2,7 +2,7 @@ import { createStore } from './store.js';
 import { norm, parseReceipt, parseReceiptMeta, checkTotal } from './parse.js';
 import { ocr, warmupOcr } from './ocr.js';
 import { gmailAvailable, fetchOrders } from './gmail.js';
-import { scan, lookupName, canonCode } from './barcode.js';
+import { scan, makeGuard, lookupName, canonCode } from './barcode.js';
 import { CATS, LOCS, LEGACY_CATEGORY, canonCategory, canonLocation, catInfo, locInfo, categoryOptions, subOptions, locationOptions as baseLocationOptions } from './taxonomy.js';
 import { createSync, parseLayout, locKey, roomKind, spotKind } from './floorplan.js';
 import { guessClass } from './category.js';
@@ -32,7 +32,60 @@ const toast = (m, undo) => {
 const save = (rec) => store.save(rec).catch((e) => { toast(`保存できませんでした: ${e.code || e.message}`); throw e; });
 const isLow = (i) => i.minQty > 0 && i.qty <= i.minQty;
 // 数量が変わる保存はすべてここを通す(使用履歴 log を追記)。old=null は新規。opts.skip: 処分など消費ではない変更
-const saveQty = (old, next, opts) => save(withLog(old, next, Date.now(), opts));
+const saveQty = (old, next, opts) => save(withLog(old, stampAdd(old, next, opts), Date.now(), opts));
+
+// ---------- 重複登録の注意(最後に数量が増えた記録 lastAdd) ----------
+// lastAdd: { t: 時刻ms, by: 追加した人の表示名, u: その人の uid(自分かどうかの判定用), n: 増えた数 }。品目に足すだけの任意フィールド(古い版・ルールの変更は不要)。
+// 数量が増える保存だけが更新し、減る・変わらない保存と Undo(save で元の品を書き戻す)は前の lastAdd をそのまま残す。undefined は入れない
+// hs-test=1 のときだけ window.__hsAsUser({uid,name}) で別の家族として振る舞える(検査用)
+let testUser = null;
+try { if (localStorage.getItem('hs-test') === '1') window.__hsAsUser = (u) => { testUser = u; }; } catch {}
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const meUser = () => testUser || state.user;
+const shortName = (s) => { s = String(s ?? '').trim(); const i = s.indexOf('@'); return i > 0 ? s.slice(0, i) : s; }; // メールアドレスしか無いときは @ より前
+const myName = () => (lsGet('hs-nick') || '').trim().slice(0, 20) || shortName(meUser()?.name) || '家族';
+function stampAdd(old, next, opts) {
+  if (opts?.skip) return next;
+  const d = Math.round((+next.qty || 0) - (old ? +old.qty || 0 : 0));
+  if (d > 0) return { ...next, lastAdd: { t: Date.now(), by: myName(), u: String(meUser()?.uid || ''), n: d } };
+  return old?.lastAdd && !next.lastAdd ? { ...next, lastAdd: old.lastAdd } : next;
+}
+const DUP_DAYS = [3, 7, 14, 30];
+const dupOn = () => lsGet('hs-dupwarn') !== '0';
+const dupDays = () => (DUP_DAYS.includes(+lsGet('hs-dupdays')) ? +lsGet('hs-dupdays') : 14);
+const dupActive = () => store?.mode === 'cloud' || !!testUser; // お試しモード(一人)では出さない
+// 相対時刻: さきほど / ◯時間前 / 今日 / 昨日 / ◯日前 / ◯週間前 / ◯か月前
+function agoJa(t, now = Date.now()) {
+  const ms = Math.max(0, now - t), h = ms / 36e5, a = new Date(now), b = new Date(t);
+  const dn = Math.round((new Date(a.getFullYear(), a.getMonth(), a.getDate()) - new Date(b.getFullYear(), b.getMonth(), b.getDate())) / 864e5), days = Math.floor(ms / 864e5);
+  if (h < 1) return 'さきほど';
+  if (h < 6) return `${Math.floor(h)}時間前`;
+  if (dn <= 0) return '今日';
+  if (dn === 1) return '昨日';
+  if (days < 14) return `${Math.max(2, dn)}日前`;
+  if (days < 60) return `${Math.floor(days / 7)}週間前`;
+  return `${Math.floor(days / 30)}か月前`;
+}
+const withNi = (w) => (w.endsWith('前') ? `${w}に` : w);
+// 品目 it に数量を足そうとするとき出す注意。無ければ null。lastAdd が無い古い品は、クラウドの updatedBy/updatedAt で代用(「追加した」とは言わず「最後に変更」)
+function addNote(it, now = Date.now()) {
+  if (!it || !dupActive() || !dupOn()) return null;
+  const u = meUser(), la = it.lastAdd; let t, by, mine, n = 0, weak = false;
+  if (la && +la.t > 0) { t = +la.t; by = la.by || '家族'; mine = !!u && la.u === u.uid; n = +la.n || 0; }
+  else if (it.updatedBy && +it.updatedAt > 0) { t = +it.updatedAt; by = shortName(it.updatedBy) || '家族'; mine = !!u && it.updatedBy === u.name; weak = true; }
+  else return null;
+  if (now - t > dupDays() * 864e5) return null;
+  const ago = agoJa(t, now), q = it.qty, strong = !mine && !weak && now - t <= 7 * 864e5;
+  const text = weak ? (mine ? `最後に変更したのは自分です(${ago})。いま${q}個。` : `最後に変更したのは${by}さんです(${ago})。いま${q}個。重複していませんか?`)
+    : mine ? `${withNi(ago)}自分が追加しています(${n ? `+${n}・` : ''}いま${q}個)。` : `${withNi(ago)}${by}さんが追加しています(${n ? `+${n}・` : ''}いま${q}個)。重複していませんか?`;
+  const short = weak ? `最後の変更: ${mine ? '自分' : `${by}さん`}(${ago})` : `${mine ? '自分' : `${by}さん`}が${withNi(ago)}追加${n ? `(+${n})` : ''}`;
+  return { mine, weak, strong, text, short, ago, by: mine ? '自分' : by, n };
+}
+// 確認なしスキャンで確認に回す「重複の疑い」: 他の人が期間内に追加した記録(lastAdd)がある品。自分の追加・古い品の代用(weak)は対象にしない
+const dupSuspect = (it) => { const n = addNote(it); return !!n && !n.mine && !n.weak; };
+// 品目の編集ダイアログに出す、見るだけの「最後に追加」(期間・オン/オフの設定に関係なく、クラウドで lastAdd があるとき)
+const lastLine = (it) => { const la = it?.lastAdd; if (!la || !(+la.t > 0) || !dupActive()) return ''; return `最後に追加: ${agoJa(+la.t)} ${la.u === meUser()?.uid ? '自分' : `${la.by || '家族'}さん`}${+la.n ? `(+${+la.n})` : ''}`; };
+const noteHtml = (n) => (n ? `<div class="dupn${n.strong ? ' strong' : ''}" role="note"><span class="dupi" aria-hidden="true">${n.strong ? '⚠' : 'ℹ'}</span><span>${esc(n.text)}</span></div>` : '');
 // 「今はしない」の記録(端末内のみ。60日たつと再評価される)
 const DKEY = 'hs-dismiss', DISMISS_MS = 60 * 864e5;
 const dismissed = () => { try { const o = JSON.parse(localStorage.getItem(DKEY)) || {}, n = Date.now(); return Object.fromEntries(Object.entries(o).filter(([, t]) => n - t < DISMISS_MS)); } catch { return {}; } };
@@ -604,6 +657,10 @@ function renderFamily(v) {
   const link = `${location.origin}${location.pathname}?join=${h.id}`;
   v.innerHTML = `<h2 class="vh">家族と設定</h2><div class="card"><h3>${esc(h.name)}</h3>${cloud ? `<p class="sub">家族に下のリンクを送ってください。開いてログインすると、参加の画面にコードが自動で入ります。</p><div class="code" id="code">${esc(h.id)}</div>
     <div class="row" style="flex-wrap:wrap"><button class="b p" id="sh" style="flex:1 1 45%;white-space:normal">家族にリンクを送る</button><button class="b" id="cl" style="flex:1 1 45%;white-space:normal">リンクをコピー</button><button class="b" id="cp" style="flex:1 1 45%;white-space:normal">コードだけコピー</button></div>` : `<p class="sub">いまは、この携帯だけで使っています(家族とは共有されません)。家族で共有するには js/config.js に Firebase の設定が必要です(README参照)。</p>`}</div>
+  <div class="card" id="dpw"><h3>重複の注意</h3><p class="sub">同じ品を、家族がそれぞれ登録して数がずれるのを防ぎます。登録済みの品に数量を足すとき、「3日前に◯◯さんが追加しています」と知らせます。この設定はこの端末だけのものです。</p>
+  <label class="swl"><input type="checkbox" id="dw-on" ${dupOn() ? 'checked' : ''}><span>最近の追加を知らせる</span></label>
+  <fieldset class="rds" id="dw-days"><legend>知らせる期間</legend>${DUP_DAYS.map((n) => `<label class="rdo"><input type="radio" name="dwd" value="${n}" ${dupDays() === n ? 'checked' : ''}><span class="rdt"><b>${n}日以内</b></span></label>`).join('')}</fieldset>
+  <label for="dw-nick">家族の中での呼び名(任意)</label><input id="dw-nick" maxlength="20" autocomplete="off" enterkeyhint="done" value="${esc(lsGet('hs-nick') || '')}" placeholder="空なら「${esc(shortName(state.user?.name) || '家族')}」と表示"><p class="sub">家族に「◯◯さんが追加」と表示される名前です。${cloud ? '' : 'いまは1人で使っているので、注意は出ません(家族で共有すると出ます)。'}</p></div>
   <div class="card"><h3>データの書き出し</h3><p class="sub">いまの在庫(${items.length}件)を、表計算ソフトなどで開けるファイルに保存します。</p><div class="row"><button class="b grow" id="ex-csv">CSV</button><button class="b grow" id="ex-json">JSON</button></div></div>
   <div class="card" id="xp"><h3>期限の予測</h3><label class="swl"><input type="checkbox" id="ae" ${autoExp() ? 'checked' : ''}><span>期限が書いていないとき、予測で自動入力する</span></label>
   <fieldset class="rds" id="xst"><legend>予測のきびしさ</legend>${STRICT.map(([k, t, d]) => `<label class="rdo"><input type="radio" name="xst" value="${k}" ${strictLv() === k ? 'checked' : ''}><span class="rdt"><b>${t}</b><span class="rdd">${d}</span><span class="rdd">入る量: <b>${HOWMANY[k]}</b>${COVER[k] ? `(${COVER[k]})` : ''}</span></span></label>`).join('')}</fieldset>
@@ -629,6 +686,9 @@ function renderFamily(v) {
     $('#xs-reset').disabled = !x.n;
   };
   xsPaint();
+  $('#dw-on').onchange = (e) => { lsSet('hs-dupwarn', e.target.checked ? '1' : '0'); toast(e.target.checked ? '重複の注意をオンにしました' : '重複の注意をオフにしました'); };
+  $('#dw-days').onchange = (e) => { if (!DUP_DAYS.includes(+e.target.value)) return; lsSet('hs-dupdays', e.target.value); toast(`${e.target.value}日以内の追加を知らせます`); };
+  $('#dw-nick').onchange = (e) => { const t = e.target.value.trim().slice(0, 20); e.target.value = t; try { t ? localStorage.setItem('hs-nick', t) : localStorage.removeItem('hs-nick'); } catch {} toast(t ? `呼び名を「${t}」にしました` : '呼び名をもとに戻しました'); };
   $('#ae').onchange = (e) => { lsSet('hs-autoexp', e.target.checked ? '1' : '0'); toast(e.target.checked ? '予測の自動入力をオンにしました' : '予測の自動入力をオフにしました'); };
   $('#xst').onchange = (e) => { if (!LEVELS.includes(e.target.value)) return; lsSet('hs-expstrict', e.target.value); toast(`予測のきびしさを「${STRICT.find((r) => r[0] === e.target.value)[1]}」にしました`); };
   $('#xbulk').onclick = () => bulkExpiry({});
@@ -927,7 +987,7 @@ function reviewDialog() {
   if (ph.open === null) ph.open = hasPh && (receipts.some((r) => r.note) ? innerHeight >= 500 : innerHeight >= 700 && draft.some((c) => flagsOf(c))); // 低い画面では写真を最初はしまっておく(編集欄が狭くなるため)
   const row = (c, n) => {
     const e = rowEff(c), lo = locationOptions(items);
-    return `<div class="card rv" data-row="${n}"><div class="fl" data-fl="${n}"></div><div class="row"><input type="checkbox" data-on="${n}" ${c.on ? 'checked' : ''} aria-label="登録する"><input class="grow" data-nm="${n}" list="rv-names" autocomplete="off" autocorrect="off" enterkeyhint="next" value="${esc(c.name)}" aria-label="品名"><button class="b d" data-rm="${n}" aria-label="この行を削除">✕</button></div>
+    return `<div class="card rv" data-row="${n}"><div class="fl" data-fl="${n}"></div><div class="dupr" data-dn="${n}" hidden></div><div class="row"><input type="checkbox" data-on="${n}" ${c.on ? 'checked' : ''} aria-label="登録する"><input class="grow" data-nm="${n}" list="rv-names" autocomplete="off" autocorrect="off" enterkeyhint="next" value="${esc(c.name)}" aria-label="品名"><button class="b d" data-rm="${n}" aria-label="この行を削除">✕</button></div>
     <div class="rv2"><div><label>カテゴリ</label><select data-ct="${n}">${selOpts(withCur(categoryOptions(items), e.category), e.category)}</select></div>
     <div><label>数量</label><input data-q="${n}" type="number" inputmode="numeric" min="1" value="${c.qty}"></div><div><label>金額(円)</label><input data-pr="${n}" type="number" inputmode="numeric" enterkeyhint="next" min="0" value="${c.price || ''}"></div></div>
     <details class="rvc" data-rc="${n}" ${rvOpen.has(c) ? 'open' : ''}><summary data-rcs="${n}">${rcText(e)}${expSum(c)}</summary><div class="grid2"><div><label>小分類</label><select data-sb="${n}">${selOpts(withCur(subOptions(e.category, items), e.sub), e.sub)}</select></div><div><label>置き場所</label><select data-lc="${n}">${locHtml(withCur(lo, e.location), e.location, true)}</select></div><div><label>期限</label><input type="date" data-ex="${n}" value="${esc(c.expiry || '')}"></div></div><div class="sub exs" data-es="${n}"></div></details>
@@ -947,6 +1007,7 @@ function reviewDialog() {
   ${hasPh ? `<div id="phpn" ${ph.open ? '' : 'hidden'}><div class="phw"><div class="phc">${phSel}<button type="button" class="b" data-zm="-1" aria-label="写真を小さくする">－</button><button type="button" class="b" data-zm="1" aria-label="写真を大きくする">＋</button><button type="button" class="b" id="phfs">全画面</button></div>
   <div class="phv" tabindex="0" role="region" aria-label="レシートの写真(指でなぞると動かせます)"><img id="phimg" src="${receipts[ph.sel].photo}" alt="レシートの写真" style="width:${ph.zoom}%"></div></div></div>` : ''}</div>
   <h3 id="dlg-h" tabindex="-1" autofocus>${manual ? '写真を見ながら入力してください' : 'この内容で登録しますか?'}</h3>${acb()}${ctxEmpty() ? '' : '<button type="button" class="b wide" id="acall">手で変えた行も、追加先にそろえる</button>'}<p class="sub">${manual ? '名前と金額を入れてください。次の欄へは「次へ」キーで進めます。' : '黄色の行は読み間違いかもしれません。写真を見て、名前・数量・金額を直せます。'}同じ名前が在庫にあれば数量を足します。</p>
+  <div class="dupb" id="dupb" role="status" hidden><div><span aria-hidden="true">⚠ </span><span id="dupt"></span></div><button type="button" class="b" id="dupbtn"></button></div>
   <datalist id="rv-names">${names.map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
   ${receipts.map(head).join('')}${draft.some((c) => c.rid === undefined) ? draft.map((c, i) => (c.rid === undefined ? row(c, i) : '')).join('') + add(undefined) : ''}
   ${receipts.length ? `<div class="row" style="margin-top:8px"><label class="b grow filebtn">写真を撮って追加<input type="file" id="more-cam" accept="image/*" capture="environment" class="vh"></label><label class="b grow filebtn">アルバムから追加<input type="file" id="more" accept="image/*" multiple class="vh"></label></div>` : ''}
@@ -978,7 +1039,26 @@ function reviewDialog() {
     const cf = $('#cf');
     if (!n) { delete d.dataset.cf; cf.hidden = true; }
     else if (d.dataset.cf) { cf.hidden = false; cf.innerHTML = `<span><span aria-hidden="true">⚠ </span>${nn ? `${nn + np}件の品名・金額が未確認です` : `${np}件の金額が未確認です`}。写真と見くらべましたか?</span><button type="button" class="b" id="cf-j">確認する</button>`; $('#cf-j').onclick = jump; }
-    $('#phbar').hidden = !hasPh && !n;
+    $('#phbar').hidden = !hasPh && !n; paintDup();
+  };
+  // 重複の注意: 在庫の品に足される行に「◯◯さんが3日前に追加」のバッジ。上に件数と「注意のある行のチェックを外す」(元に戻せる)
+  const noteOf = (c) => (c.gap || !c.name.trim() ? null : addNote(items.find((i) => norm(i.name) === norm(c.name))));
+  const paintDup = () => {
+    const rows = draft.filter((c) => noteOf(c));
+    draft.forEach((c, i) => {
+      const el = d.querySelector(`[data-dn="${i}"]`); if (!el) return; const nt = noteOf(c);
+      el.hidden = !nt; el.classList.toggle('strong', !!nt?.strong); el.innerHTML = nt ? `<span class="dupi" aria-hidden="true">${nt.strong ? '⚠' : 'ℹ'}</span><span>${esc(nt.short)}</span>` : '';
+    });
+    const b = $('#dupb'); b.hidden = !rows.length; if (!rows.length) return;
+    $('#dupt').textContent = `${rows.length}件は最近追加された品です。重複していないか確認してください。`;
+    $('#dupbtn').textContent = rows.some((c) => c.on) ? '注意のある行のチェックを外す' : rows.some((c) => c.dupOff) ? '外したチェックを元に戻す' : '注意のある行のチェックを外す';
+    $('#dupbtn').disabled = !rows.some((c) => c.on || c.dupOff);
+  };
+  const dupSet = (rows, on) => { rows.forEach((c) => { c.on = on; c.dupOff = !on; }); d.querySelectorAll('[data-on]').forEach((e) => (e.checked = draft[e.dataset.on].on)); cnt(); refreshFlags(); };
+  $('#dupbtn').onclick = () => {
+    const rows = draft.filter((c) => noteOf(c));
+    if (rows.some((c) => c.on)) { const off = rows.filter((c) => c.on); dupSet(off, false); toast(`${off.length}件のチェックを外しました`, () => { dupSet(off, true); }); }
+    else dupSet(rows.filter((c) => c.dupOff), true);
   };
   const refresh = (first) => { receipts.forEach((r, n) => {
     const e = d.querySelector(`[data-ck="${n}"]`), h = checkHtml(r, n); d.querySelector(`[data-rt="${n}"]`).classList.toggle('bad', !r.total);
@@ -990,7 +1070,7 @@ function reviewDialog() {
     reviewDialog(); toast('差額を「その他」として足しました(在庫には登録しません)');
   };
   const addRow = (rid) => { draft.push(blankRow(rid)); reviewDialog(); d.querySelector(`[data-nm="${draft.length - 1}"]`)?.focus(); };
-  d.querySelectorAll('[data-on]').forEach((e) => (e.onchange = () => { draft[e.dataset.on].on = e.checked; cnt(); refreshFlags(); }));
+  d.querySelectorAll('[data-on]').forEach((e) => (e.onchange = () => { draft[e.dataset.on].on = e.checked; draft[e.dataset.on].dupOff = false; cnt(); refreshFlags(); }));
   d.querySelectorAll('[data-nm]').forEach((e) => {
     const n = +e.dataset.nm;
     e.oninput = () => { const c = draft[n]; c.name = e.value; if (c.fix) { c.fix = false; d.querySelector(`[data-fx="${n}"]`)?.remove(); } cnt(); refreshFlags(); };
@@ -1066,7 +1146,7 @@ function reviewDialog() {
       } else rec = { name: c.name.trim(), qty: c.qty, category: e.category, ...(e.sub ? { sub: e.sub } : {}), location: e.location, minQty: 0, buyQty: 1, price: c.price || 0, boughtAt: c.boughtAt || '', source: c.source, srcKeys: keys, ...(e.auto ? { auto: true } : {}) };
       if (!ex && c.expiry) putExpiry(rec, { date: c.expiry, kind: c.expiryKind, src: c.expirySrc || '手入力', from: c.expiryFrom || todayStr(), level: c.expiryLevel });
       if (rec.location) wheres.add(rec.location);
-      rec = withLog(ex || null, rec); // 数量の履歴を追記
+      rec = withLog(ex || null, stampAdd(ex || null, rec)); // 数量の履歴・最後に追加した記録を追記
       save(rec).catch(() => {}); byName.set(norm(c.name), rec); n++; // 送信は待たず、失敗は toast で知らせる
     }
     d.close(); toast(`${wheres.size === 1 ? `${[...wheres][0]}に` : ''}${n}件を登録しました`); tab = 'stock'; render();
@@ -1080,22 +1160,104 @@ function reviewDialog() {
 }
 
 // ---------- バーコード追加 ----------
+// 「確認なしで追加」(hs-scanauto。既定オフ=いままでどおり読むたびに登録フォーム)。オンのときは、カメラを開いたまま、番号を読むと確認なしで足す:
+//   登録済みの品(番号一致) → その場で数量を足す(場所・分類はそのまま) / 初めての番号で名前が見つかった → 追加先 > 自動分類・自動の期限で登録
+//   名前が見つからない・重複の疑い(他の人が期間内に追加。hs-scandup が既定オン) → フォームを出して聞く。終わるとカメラを開き直して続ける
+// 同じ番号の二重読みは barcode.js の makeGuard で防ぐ(映り続けている間と、直前から3秒は読まない)
+const scanAuto = () => lsGet('hs-scanauto') === '1';
+const scanDup = () => lsGet('hs-scandup') !== '0';
+// 追加先 > 自動分類 で、新しい品の分類・置き場所を決める(フォームの classForm と同じ優先。手で選ぶ欄が無いので touched は全部 false)
+function autoPlace(name, id) {
+  const x = addCtx, catX = x.category || '', subX = catX ? x.sub || '' : '', locX = x.location || '';
+  const r = autoClassify({ id, name, category: catX, sub: subX, location: locX }, items, { locs: locationOptions(items) });
+  const category = catX || r.category, sub = subX || r.sub, location = locX || r.location;
+  return { category, sub, location, auto: !!((!catX && category) || (!locX && location)), touched: { c: false, s: false, l: false } };
+}
+// 自動の期限(登録フォームと同じ: 前回 > 予測。いまの期限が残っている品は変えない)
+async function autoB(name, code, same) {
+  if ((same && same.expiry && same.qty > 0) || !name || !autoExp()) return {};
+  const pv = prevInterval(name, code);
+  if (pv) return { date: plusDays(todayStr(), pv.days), kind: pv.kind, src: '前回', from: todayStr() };
+  const v = autoPlace(name, same?.id), r = autoPred(await predictSafe({ name, category: v.category, sub: v.sub, location: v.location }));
+  return r ? { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() } : {};
+}
+const AUTO_HTML = `<div class="sap" id="sap"><button type="button" class="sab" id="sa-sw" role="switch" aria-checked="false"><span class="sak" aria-hidden="true"></span><span class="sat"><b>確認なしで追加</b><span class="sub" id="sa-h"></span></span></button>
+  <div id="sa-opt" hidden><label class="swl"><input type="checkbox" id="sa-dup"><span>重複の疑いのときだけ確認する</span></label>
+  <div class="sas"><span id="sa-sl">1回に足す数</span><button type="button" class="b" id="sa-m" aria-label="1回に足す数を減らす">−</button><output id="sa-n" aria-labelledby="sa-sl">1</output><button type="button" class="b" id="sa-p" aria-label="1回に足す数を増やす">＋</button></div></div></div>`;
+const RES_HTML = `<div class="sar" id="sar"><div id="sa-res" role="status" aria-live="polite"></div><div class="sat2" id="sa-bar" hidden><span id="sa-cnt"></span><button type="button" class="b" id="sa-undo" hidden>直前の1件を元に戻す</button></div></div>`;
 async function barcodeAdd() {
   const d = $('#dlg'); openDlg('barcode');
+  const guard = makeGuard(), S = { n: 0, msg: '', undo: null, name: '', step: 1, t: 0 };
+  const paintAuto = () => {
+    const sw = d.querySelector('#sa-sw'); if (!sw) return; // フォームなどに画面が変わったあとは何もしない
+    const on = scanAuto();
+    sw.setAttribute('aria-checked', on); d.querySelector('#sa-h').textContent = on ? '読み取るとすぐ足します' : '読み取るたびに確認の画面を出します';
+    d.querySelector('#sa-opt').hidden = !on; d.querySelector('#sa-dup').checked = scanDup(); d.querySelector('#sa-n').textContent = S.step;
+    d.querySelector('#sa-res').textContent = S.msg; d.querySelector('#sar').classList.toggle('on', on || !!S.n);
+    d.querySelector('#sa-bar').hidden = !S.n && !S.undo; d.querySelector('#sa-cnt').textContent = `今回 ${S.n}品`; d.querySelector('#sa-undo').hidden = !S.undo;
+  };
+  const say = (m, keep) => { S.msg = m; clearTimeout(S.t); paintAuto(); if (m && !keep) S.t = setTimeout(() => { S.msg = ''; paintAuto(); }, 5000); };
+  // 保存できたら(確認なしでも、フォームからでも): 今回の合計・直前の1件を戻す
+  const saved = ({ same, rec, name, add }, quiet) => {
+    S.n++; S.name = name; S.undo = () => (same ? save(same) : store.remove(rec.id));
+    if (quiet) try { navigator.vibrate?.(30); } catch {}
+    say(same ? `✓ ${name} +${add}(いま${rec.qty}個)` : `✓ ${name} を登録(${rec.location || '場所はおまかせ'}・${add}個)`);
+  };
+  const onCode = async (code) => {
+    if (!scanAuto()) return true; // オフ: いつもどおり登録フォーム
+    const c = canonCode(code); let same = items.find((i) => canonCode(i.barcode) === c), name = same?.name || '';
+    if (!same) {
+      say(`${c} の商品名を調べています…`, true);
+      try { name = await lookupName(c); } catch { name = ''; }
+      if (!name) { say(''); return true; } // 名前が見つからない: フォームで聞く
+      same = items.find((i) => norm(i.name) === norm(name));
+    }
+    if (!scanAuto() || (same && scanDup() && dupSuspect(same))) { say(''); return true; } // 切り替えられた/重複の疑い: フォームで確認
+    const v = autoPlace(name, same?.id), B = await autoB(name, c, same), add = S.step;
+    if (same) same = items.find((i) => i.id === same.id) || same; // 待っているあいだに変わっていれば最新を使う
+    const rec = barcodeRec({ same, name, code: c, add, v, B });
+    saveQty(same || null, rec).catch(() => {});
+    guard.mark(code); saved({ same: same || null, rec, name, add }, true);
+    return false;
+  };
+  const mount = () => {
+    d.querySelector('h3')?.setAttribute('id', 'dlg-h');
+    d.querySelector('h3')?.insertAdjacentHTML('afterend', acb()); // 読み取り画面の上に追加先バー(読み取りの部品 barcode.js は変えずに差し込む)
+    d.querySelector('.acb')?.insertAdjacentHTML('afterend', AUTO_HTML);
+    d.querySelector('#bv')?.insertAdjacentHTML('afterend', RES_HTML);
+    const set = (k, v) => { lsSet(k, v); paintAuto(); };
+    d.querySelector('#sa-sw').onclick = () => { set('hs-scanauto', scanAuto() ? '0' : '1'); say(scanAuto() ? '確認なしで追加: オン' : '確認なしで追加: オフ'); };
+    d.querySelector('#sa-dup').onchange = (e) => set('hs-scandup', e.target.checked ? '1' : '0');
+    d.querySelector('#sa-m').onclick = () => { S.step = Math.max(1, S.step - 1); paintAuto(); };
+    d.querySelector('#sa-p').onclick = () => { S.step = Math.min(9, S.step + 1); paintAuto(); };
+    d.querySelector('#sa-undo').onclick = () => { const u = S.undo; if (!u) return; S.undo = null; S.n = Math.max(0, S.n - 1); Promise.resolve().then(u).catch(() => {}); say(`↩ ${S.name} の追加を取り消しました`); };
+    paintAuto();
+  };
   for (;;) {
     ctxHook = null;
-    const sp = scan(d); d.querySelector('h3')?.setAttribute('id', 'dlg-h');
-    d.querySelector('h3')?.insertAdjacentHTML('afterend', acb()); // 読み取り画面の上に追加先バー(読み取りの部品 barcode.js は変えずに差し込む)
-    // 番号入力欄で Enter でも決定できるようにする
-    d.querySelector('#bn')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') d.querySelector('#bg')?.click(); });
+    const sp = scan(d, { guard, onCode });
+    mount();
     const code = await sp; if (!code) return d.close();
-    if (!(await barcodeForm(d, code))) return d.close(); // false=終了 / true=続けて読む
+    if (!(await barcodeForm(d, code, { onSaved: (x) => saved(x) }))) return d.close(); // false=終了 / true=続けて読む
+    guard.mark(code); // フォームのあいだに映っていた番号を、カメラの再開直後にもう一度読まない
   }
 }
 
+// 読み取った番号の品を作る/数量を足す(登録フォームと確認なしスキャンで共通)。same=登録済み・同名の品、v=分類・置き場所、B=期限
+function barcodeRec({ same, name, code, add, v, B }) {
+  if (!same) { const rec = { id: newId(), name, qty: add, category: v.category, ...(v.sub ? { sub: v.sub } : {}), location: v.location, minQty: 0, buyQty: 1, barcode: code, source: 'barcode', ...(v.auto ? { auto: true } : {}) }; if (B.date) putExpiry(rec, B); return rec; }
+  const rec = { ...same, qty: same.qty + add, barcode: code }; // 登録済み・同名の品は数量を足すだけ。場所・分類は、空のときと手で選び直したときだけ入れる(追加先では上書きしない)
+  const catNew = v.touched.c || v.touched.s || !same.category, locNew = v.touched.l || !same.location;
+  if (catNew) { rec.category = v.category; if (v.sub) rec.sub = v.sub; else delete rec.sub; }
+  if (locNew) rec.location = v.location;
+  if ((catNew || locNew) && v.auto) rec.auto = true; else if (v.touched.c || v.touched.s || v.touched.l) delete rec.auto;
+  if (B.date) { if (B.src === '手入力' || B.src === '写真') xsJudge(same, B.date); putExpiry(rec, B); } // 数量を足すだけなら期限は変えない(新しい期限を入れたときだけ更新)
+  return rec;
+}
 // 読み取った番号の登録フォーム。登録済みなら数量を足す。戻り値: 続けるか
+// opts.onSaved({same, rec, name, add}): 保存したあとに呼ぶ(確認なしスキャンの「今回◯品」「元に戻す」用)
 // 名前の検索・見つからないときの案内・パッケージ文字の読み取り(OCR)は lookup-ui.js。登録すると、品目にこの番号(barcode)が付き、次からは検索せずに出る
-function barcodeForm(d, code0) {
+function barcodeForm(d, code0, opts = {}) {
   return new Promise(async (resolve) => {
     let bc, ui;
     try { [bc, ui] = await Promise.all([import('./barcode.js'), import('./lookup-ui.js')]); } // barcode.js は読み込み済み
@@ -1104,13 +1266,23 @@ function barcodeForm(d, code0) {
     const ex = items.find((i) => bc.canonCode(i.barcode) === code);
     d.innerHTML = `<form id="b-form" autocomplete="off"><h3 id="dlg-h">${ex ? '登録済みの商品' : '新しい商品'}</h3><div class="sub">バーコード ${esc(code)}</div>${acb()}
     <label for="b-n">名前</label><input id="b-n" value="${esc(ex?.name || '')}" placeholder="${ex ? '' : '商品名を検索中…'}">
+    <div id="b-dup"></div>
     <div class="sub" id="b-note" role="status" aria-live="polite" style="margin-top:4px"></div><div id="b-help" hidden></div>
     <div class="grid2"><div><label for="b-q">${ex ? `追加する数(いま ${ex.qty})` : '数量'}</label><input id="b-q" type="number" inputmode="numeric" enterkeyhint="done" min="1" value="1"></div>
     <div><label for="b-c">カテゴリ</label><select id="b-c"></select></div><div><label for="b-s">小分類</label><select id="b-s"></select></div><div><label for="b-l">置き場所</label><select id="b-l"></select></div></div>
     <div class="exr" id="b-ex"><div class="exl" id="b-et" role="status" aria-live="polite"></div><label class="b p filebtn xbig">📷 期限を撮る<input type="file" accept="image/*" capture="environment" class="vh" id="b-ep"></label><div class="exa"><button type="button" class="b" id="b-ei">日付を入力</button><button type="button" class="b" id="b-ex-x" hidden>外す</button></div></div>
     <div class="sub" id="b-h" style="margin-top:4px">${ex ? '登録済みの商品なので、置き場所・分類はそのままです(変えるときだけ選びます)。' : ''}</div>
-    <div class="btns" style="margin-top:12px"><button type="button" class="b" id="bx">終了</button><button type="submit" class="b p grow" id="bok">${ex ? '数量を追加して次へ' : '登録して次へ'}</button></div></form>`;
+    <div class="btns" style="margin-top:12px"><button type="button" class="b" id="bx">終了</button><button type="button" class="b" id="b-no" hidden>追加しない(重複でした)</button><button type="submit" class="b p grow" id="bok">${ex ? '数量を追加して次へ' : '登録して次へ'}</button></div></form>`;
     const n = d.querySelector('#b-n'); let typed = false, stopUi = () => {};
+    // 重複の注意: 登録済み・同名の品に足すとき、最近の追加を知らせる。出ているときは「それでも追加する」/「追加しない」
+    const sameNow = () => ex || (n.value.trim() ? items.find((i) => norm(i.name) === norm(n.value)) : null);
+    const paintDup = () => {
+      const s = sameNow(), nt = addNote(s), box = d.querySelector('#b-dup'); if (!box) return;
+      const h = noteHtml(nt); if (box.innerHTML !== h) box.innerHTML = h;
+      d.querySelector('#b-no').hidden = !nt;
+      d.querySelector('#bok').textContent = nt ? 'それでも追加する' : ex ? '数量を追加して次へ' : '登録して次へ';
+    };
+    paintDup();
     // 登録済みの商品は、いまの場所・分類を表示するだけ(追加先は使わない)。新しい商品は 手で選んだ値 > 追加先 > 自動分類
     const cf = classForm({ fC: d.querySelector('#b-c'), fS: d.querySelector('#b-s'), fL: d.querySelector('#b-l'), getName: () => n.value, id: ex?.id, init: ex ? { category: canonCategory(ex.category, guessClass(ex.name).category), sub: ex.sub, location: canonLocation(ex.location, ex.name), auto: ex.auto } : {}, useCtx: !ex,
       onChange: () => { if (!ex) d.querySelector('#b-h').textContent = cf.hint(); } });
@@ -1143,10 +1315,11 @@ function barcodeForm(d, code0) {
     d.querySelector('#b-ep').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) expirySheet(f, { from: d.querySelector('#b-ep'), doneFocus: () => d.querySelector('#bok'), onPick: (r) => setB({ ...r, src: '写真' }) }); }; // 撮って決めたら、すぐ「登録して次へ」を押せる位置へ
     d.querySelector('#b-ex-x').onclick = () => { tok++; Object.assign(B, { date: '', kind: '', src: '', from: '', note: '', level: '', user: true }); paintB(); d.querySelector('#b-ei').focus(); };
     d.querySelector('#b-ei').onclick = () => expiryInputSheet(B, { info: () => { const v = cf.values(); return { name: n.value, category: v.category, sub: v.sub, location: v.location }; }, code, from: d.querySelector('#b-ei'), onDone: (S) => { tok++; Object.assign(B, { date: S.date, kind: S.kind, src: S.date ? S.src : '', from: S.date ? S.from : '', note: S.note || '', level: S.date && S.src === '予測' ? S.level || '' : '', user: true }); paintB(); } });
-    n.oninput = () => { typed = true; if (!ex) cf.recompute(); recompute(); };
-    const apply = (name, fromOcr) => { n.value = name; if (fromOcr) typed = true; cf.recompute(); recompute(); }; // 検索結果・OCRの候補を名前欄へ。分類は 手で選んだ値 > 追加先 > 名前からの推定
+    n.oninput = () => { typed = true; if (!ex) cf.recompute(); recompute(); paintDup(); };
+    const apply = (name, fromOcr) => { n.value = name; if (fromOcr) typed = true; cf.recompute(); recompute(); paintDup(); }; // 検索結果・OCRの候補を名前欄へ。分類は 手で選んだ値 > 追加先 > 名前からの推定
     if (!ex) stopUi = ui.mountLookup(d, { code, input: n, apply, isTyped: () => typed });
     d.querySelector('#bx').onclick = () => { stopUi(); resolve(false); };
+    d.querySelector('#b-no').onclick = () => { stopUi(); toast('追加しませんでした'); resolve(true); }; // 重複だった: 何も保存せず次のスキャンへ
     let sent = false;
     d.querySelector('#b-form').onsubmit = async (ev) => {
       ev.preventDefault();
@@ -1156,16 +1329,9 @@ function barcodeForm(d, code0) {
       const add = Math.max(1, +d.querySelector('#b-q').value || 1);
       const same = ex || items.find((i) => norm(i.name) === norm(name)), v = cf.values();
       stopUi();
-      let rec;
-      if (same) { // 登録済み・同名の品は数量を足すだけ。場所・分類は、空のときと手で選び直したときだけ入れる(追加先では上書きしない)
-        rec = { ...same, qty: same.qty + add, barcode: code };
-        const catNew = v.touched.c || v.touched.s || !same.category, locNew = v.touched.l || !same.location;
-        if (catNew) { rec.category = v.category; if (v.sub) rec.sub = v.sub; else delete rec.sub; }
-        if (locNew) rec.location = v.location;
-        if ((catNew || locNew) && v.auto) rec.auto = true; else if (v.touched.c || v.touched.s || v.touched.l) delete rec.auto;
-        if (B.date) { if (B.src === '手入力' || B.src === '写真') xsJudge(same, B.date); putExpiry(rec, B); } // 数量を足すだけなら期限は変えない(新しい期限を入れたときだけ更新)
-      } else { rec = { name, qty: add, category: v.category, ...(v.sub ? { sub: v.sub } : {}), location: v.location, minQty: 0, buyQty: 1, barcode: code, source: 'barcode', ...(v.auto ? { auto: true } : {}) }; if (B.date) putExpiry(rec, B); }
+      const rec = barcodeRec({ same, name, code, add, v, B });
       saveQty(same || null, rec).catch(() => {});
+      opts.onSaved?.({ same: same || null, rec, name, add });
       toast(`${name} を${rec.location ? `${rec.location}に` : ''}追加しました${B.date && estSrc(B.src) ? `(期限は${tagOf(B.src, B.level)} ${dateJa(B.date)})` : ''}`); resolve(true);
     };
   });
@@ -1665,7 +1831,7 @@ function editDialog(it, memo, focus) {
   const suggest = () => {
     cf.recompute();
     const ex = dupOf();
-    $('#f-dup').textContent = ex ? `「${ex.name}」は登録済みです(いま ${ex.qty})。追加すると数量が足されます(場所・分類はそのまま)。` : '';
+    $('#f-dup').innerHTML = ex ? `${esc(`「${ex.name}」は登録済みです(いま ${ex.qty})。追加すると数量が足されます(場所・分類はそのまま)。`)}${noteHtml(addNote(ex))}` : esc(lastLine(it));
     $('#ok').textContent = ex ? '数量を足す' : it ? '保存' : '追加';
   };
   $('#f-n').oninput = () => { suggest(); ed.paint(); }; suggest();
@@ -1757,7 +1923,7 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v26'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v27'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;

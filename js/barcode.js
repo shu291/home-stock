@@ -73,8 +73,22 @@ const camError = (e) => {
   return `カメラを開けませんでした(${n || e?.message || '不明'})`;
 };
 
+// 連続モード用の二重読み防止。同じ番号がカメラに映り続けている間(または前回の追加から holdMs 以内)は、もう一度は受け付けない。
+// 一度映らなくなって gapMs たち、かつ前回から holdMs たてば、同じ番号をまた受け付ける(同じ品を続けて何個も足すときは「1回に足す数」で)
+export function makeGuard(gapMs = 1500, holdMs = 3000) {
+  const m = new Map();
+  return {
+    mark(c, now = Date.now()) { m.set(c, { at: now, seen: now }); },
+    blocked(c, now = Date.now()) { const e = m.get(c); if (!e) return false; const b = now - e.seen < gapMs || now - e.at < holdMs; e.seen = now; return b; },
+  };
+}
+
 // ダイアログ d の中でカメラを開き、番号を1つ読む。やめたら null
-export function scan(d) {
+// opts.onCode(code) を渡すと「連続モード」: 番号を読むたびに onCode を呼び(async 可)、カメラは開いたまま続ける。
+//   onCode が true を返したら、カメラを止めてその番号で resolve する(登録フォームを出したいとき)。やめる・閉じるは null。
+//   opts.guard(makeGuard)があれば、同じ番号の二重読みを防ぐ。opts を渡さなければ従来どおり(1つ読んだら終了)
+export function scan(d, opts = {}) {
+  const { onCode, guard } = opts, keep = typeof onCode === 'function';
   return new Promise((resolve) => {
     d.innerHTML = `<h3 id="dlg-h" tabindex="-1">バーコードを読み取る</h3><video id="bv" playsinline muted autoplay style="width:100%;border-radius:12px;background:#000;min-height:160px"></video>
     <div class="sub" id="bs" role="status">カメラを起動中…</div>
@@ -83,16 +97,22 @@ export function scan(d) {
     d.setAttribute('aria-labelledby', 'dlg-h');
     const $ = (s) => d.querySelector(s);
     const say = (t) => { const e = d.querySelector('#bs'); if (e) e.textContent = t; }; // 読み取りが終わって画面が変わった後は何もしない
-    let done = false, stop = () => {};
+    let done = false, busy = false, stop = () => {};
     const finish = (code) => { if (done) return; done = true; stop(); resolve(code); };
+    // 読めた番号の受け渡し。連続モードでは onCode の処理中は次を読まない(busy)。true が返ったら終了して番号を返す
+    const emit = async (c) => {
+      if (!keep) return finish(c);
+      if (busy || done) return; busy = true; guard?.mark(c);
+      try { if (await onCode(c)) finish(c); } catch { /* 次へ */ } finally { busy = false; }
+    };
     $('#bx').onclick = () => finish(null);
     d.addEventListener('close', () => finish(null), { once: true });
-    $('#bg').onclick = () => { const n = normalizeScan($('#bn').value); n ? finish(n.code) : say('番号が正しくありません(8桁・12桁・13桁の数字。入力ミスがないか確認してください)'); };
+    $('#bg').onclick = () => { const n = normalizeScan($('#bn').value); if (!n) return say('番号が正しくありません(8桁・12桁・13桁の数字。入力ミスがないか確認してください)'); if (keep) $('#bn').value = ''; emit(n.code); };
     $('#bn').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#bg').click(); } };
     $('#bp').onchange = async (e) => {
       const f = e.target.files[0]; e.target.value = ''; if (!f) return;
       say('写真を読み取り中…');
-      try { const c = await decodePhoto(f); c ? finish(c) : say('写真から読み取れませんでした。バーコードを大きく、ピントを合わせて撮り直すか、番号を入力してください'); }
+      try { const c = await decodePhoto(f); c ? emit(c) : say('写真から読み取れませんでした。バーコードを大きく、ピントを合わせて撮り直すか、番号を入力してください'); }
       catch (err) { say(`写真を読み取れませんでした(${err?.message || '不明'})`); }
     };
     (async () => {
@@ -111,19 +131,21 @@ export function scan(d) {
       const t0 = Date.now(); let last = '', lastAt = 0, zxFail = 0;
       const accept = (raw, fmt) => { // 同じ番号を連続2回読めたら確定(読み間違い防止)
         const c = normalizeScan(raw, fmt)?.code; if (!c) return false;
-        if (c === last && Date.now() - lastAt < 2000) { finish(c); return true; }
+        if (guard?.blocked(c)) { last = ''; return false; } // 追加したばかり・映り続けている番号は読まない
+        if (c === last && Date.now() - lastAt < 2000) { last = ''; emit(c); return true; }
         last = c; lastAt = Date.now(); return false;
       };
       const tick = async () => {
         if (done) return;
+        if (busy) return void setTimeout(tick, 120); // 連続モード: 前の番号の処理が終わるまで待つ
         try {
           if (v.videoWidth) {
-            if (det) { try { const r = await det.detect(v); if (r.some((x) => accept(x.rawValue, x.format))) return; } catch { /* 次へ */ } }
+            if (det) { try { const r = await det.detect(v); if (r.some((x) => accept(x.rawValue, x.format)) && !keep) return; } catch { /* 次へ */ } }
             // ZXing: 標準では使わないが、BarcodeDetector が無い/3秒読めないときに使う
             if (!det || Date.now() - t0 > 3000) {
               const k = Math.min(1, 1280 / v.videoWidth); cv.width = Math.round(v.videoWidth * k); cv.height = Math.round(v.videoHeight * k);
               ctx.drawImage(v, 0, 0, cv.width, cv.height);
-              const z = await zxDecode(cv); if (z && accept(z.text, z.format)) return;
+              const z = await zxDecode(cv); if (z && accept(z.text, z.format) && !keep) return;
             }
           }
         } catch (e) {
