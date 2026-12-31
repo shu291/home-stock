@@ -333,5 +333,16 @@ ok(nameCandidates(Array.from({ length: 30 }, (_, i) => L(`商品${'ABCDEFGHIJ'[i
   eq((await h.lk.lookup(JP)).reason, 'error', '混雑は error'); eq(h.lk.cache.get(JP), null, '見つからないとは保存しない');
 }
 
+{ // Yahoo!(中継): URL があるときだけ、楽天で見つからない品を調べる。番号が違う出品は使わない
+  const none404 = [/open\w+facts/, () => ({ status: 404, body: {} })], rk0 = [/rakuten/, () => ({ status: 200, body: rkBody([]) })];
+  const hit = () => ({ status: 200, body: { hits: [{ name: '別の品', janCode: '4900000000000' }, { name: '【送料無料】花王 ニュービーズ 800g', janCode: JP, seller: { sellerId: 's1' } }] } });
+  const h = harness([[/relay\.example/, hit], rk0, none404], { yahooRelayUrl: 'https://relay.example/y' });
+  const r = await h.lk.lookup(JP); eq([r.name, r.from], ['花王 ニュービーズ 800g', 'yahoo'], 'Yahoo! で見つかる'); ok(h.calls.some((c) => c === `https://relay.example/y?jan=${JP}`), '番号だけを中継に渡す');
+  const off = harness([[/relay\.example/, hit], rk0, none404]);
+  eq((await off.lk.lookup(JP)).reason, 'notfound', 'URL がなければ今までどおり'); ok(off.calls.every((c) => !/relay/.test(c)) && off.lk.cache.get(JP)?.miss, '呼ばない・「登録なし」は覚える');
+  const bad = harness([[/relay\.example/, () => ({ status: 502, body: {} })], rk0, none404], { yahooRelayUrl: 'https://relay.example/y' });
+  eq((await bad.lk.lookup(JP)).reason, 'error', '中継の失敗は error(登録なしと覚えない)');
+}
+
 console.log(`${pass} passed, ${fail} failed (total ${pass + fail})`);
 if (fail) process.exit(1);

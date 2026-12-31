@@ -125,3 +125,9 @@ export function pickProduct(json, code) {
   const n = String(p?.productName || '').normalize('NFKC').replace(/\s+/g, ' ').replace(/\s*\(1(?:本|個|袋|箱|パック|枚)(?:入り?)?\)$/, '').trim(); // 末尾の「(1本入)」は要らない
   return Array.from(n).slice(0, 60).join('');
 }
+
+// Yahoo!ショッピング(itemSearch v3)の応答から名前を選ぶ。janCode が一致する出品だけを使い、選び方は楽天の出品と同じ
+export function pickYahoo(json, code, opt = {}) {
+  const items = (json?.hits || []).filter((h) => String(h?.janCode || '') === code).map((h) => ({ itemName: h.name, itemCaption: code, shopCode: h.seller?.sellerId }));
+  return pickRakuten(items, code, opt);
+}

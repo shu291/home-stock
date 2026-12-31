@@ -1,4 +1,4 @@
-import { rakutenApi } from './config.js';
+import * as config from './config.js';
 import { normalizeScan, validCode, canonCode, classify } from './lookup-code.js';
 import { createLookup } from './lookup-net.js';
 export { normalizeScan, validCode, canonCode, classify };
@@ -161,6 +161,6 @@ export function scan(d, opts = {}) {
 // 商品名の検索。番号の種類で問い合わせ先を振り分け(lookup-code.js)、楽天は直列キューで間隔をあけ、結果は端末内に保存する(lookup-net.js)。
 // lookupProduct: { code, kind, name, from, reason, cached }。name が空なら reason が理由('instore' など・'notfound'・'offline'・'error')
 let lk;
-export const lookupProduct = (code, opt) => (lk ||= createLookup({ rakutenApi })).lookup(code, opt);
+export const lookupProduct = (code, opt) => (lk ||= createLookup({ rakutenApi: config.rakutenApi, yahooRelayUrl: config.yahooRelayUrl })).lookup(code, opt);
 // 従来の形(名前だけ。見つからなければ空)
 export async function lookupName(code) { return (await lookupProduct(code)).name; }
