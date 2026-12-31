@@ -97,7 +97,7 @@ async function main(base) {
   await page.click('#tabs [data-tab=ai]'); await page.waitForTimeout(200); ok((await page.textContent('#view')).length > 20, '29 おしらせタブ');
   await page.click('#tabs [data-tab=family]');
   const ft = await page.textContent('#view');
-  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v35/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v35)');
+  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v36/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v36)');
   // 期限: 使い切った品を「買った」→ 古い期限は残らない。購入日は今日(端末の日付)
   await page.evaluate((old) => { const a = JSON.parse(localStorage.getItem('hs-items')); a.push({ id: 'i-old', name: '古い納豆', qty: 0, minQty: 1, category: '食品', location: '冷蔵庫', expiry: old }); localStorage.setItem('hs-items', JSON.stringify(a)); localStorage.setItem('hs-autoexp', '0'); }, iso(new Date(+today - 5 * DAY)));
   await page.reload(); await page.waitForSelector('#tabs [data-tab=shop]'); await page.click('#tabs [data-tab=shop]');
@@ -110,6 +110,16 @@ async function main(base) {
   await page.click('#addnav'); await page.fill('#f-n', '古い納豆'); await page.waitForTimeout(100);
   ok(/「買った」で足しています/.test(await page.textContent('#f-dup')), '30c 自分が「買った」直後の追加は注意する');
   await page.click('#cx'); await shut(page);
+  await page.click('#tabs [data-tab=import]'); await page.click('#pst > summary'); await page.fill('#tx', '入力中の文章');
+  await page.evaluate(() => { const a = JSON.parse(localStorage.getItem('hs-items')); a[0].qty += 1; localStorage.setItem('hs-items', JSON.stringify(a)); });
+  await page.click('#addnav'); await page.fill('#f-n', '描き直し用'); await page.click('#ok'); await shut(page); await page.waitForTimeout(200);
+  ok((await page.inputValue('#tx')) === '入力中の文章' && await page.isVisible('#tx'), '30d 更新で描き直しても、貼り付け中の文章は残る');
+  await page.click('#tabs [data-tab=stock]'); await page.evaluate((old) => { const a = JSON.parse(localStorage.getItem('hs-items')); a.push({ id: 'i-exp', name: '期限切れの豆腐', qty: 1, location: '冷蔵庫', expiry: old }); localStorage.setItem('hs-items', JSON.stringify(a)); }, iso(new Date(+today - 3 * DAY)));
+  await page.reload(); await page.waitForSelector('.it[data-id="i-exp"]');
+  await page.click('.it[data-id="i-exp"] [data-d="-1"]'); await page.click('.it[data-id="i-exp"] [data-d="1"]'); await page.waitForTimeout(200);
+  ok(!!(await L.items(page)).find((i) => i.id === 'i-exp').expiry, '30e −の押し間違いを＋で戻しても期限は残る');
+  await page.click('#addnav'); await page.fill('#f-n', 'もう買わない品'); await page.click('#f-sum'); await page.check('#f-nb'); await page.click('#ok'); await shut(page);
+  ok(!!(await L.items(page)).find((i) => i.name === 'もう買わない品').noBuy, '30f 追加のときの「買い物リストに出さない」が保存される');
   ok(!errs.length, `31 ページエラー0 ${errs}`);
   ok(!bad.length, `32 404なし ${bad}`);
   await br.close();

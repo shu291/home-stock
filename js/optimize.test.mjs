@@ -347,7 +347,14 @@ t('plan.autoFill: 小分類も候補に入る', () => {
 t('isLow: ラインがある品はライン以下、無い品は0個で足りない(もう買わないは除く)', () => {
   assert.equal(isLow({ qty: 1, minQty: 1 }), true); assert.equal(isLow({ qty: 2, minQty: 1 }), false);
   assert.equal(isLow({ qty: 0, minQty: 0 }), true); assert.equal(isLow({ qty: 0 }), true); assert.equal(isLow({ qty: 1, minQty: 0 }), false);
-  assert.equal(isLow({ qty: 0, minQty: 0, noBuy: true }), false); assert.equal(isLow({ qty: 0, minQty: 1, noBuy: true }), true);
+  assert.equal(isLow({ qty: 0, minQty: 0, noBuy: { t: 5 } }), false); assert.equal(isLow({ qty: 0, minQty: 1, noBuy: { t: 5 } }), true);
+  assert.equal(isLow({ qty: 0, noBuy: { t: 5 }, lastAdd: { t: 9 } }), true); // 古い版の端末で買い直したあとは、また出る
+});
+
+t('mergeItems: メモは引き継ぎ、もう買わないは全部に付くときだけ残す', () => {
+  const a = { id: 'a', name: '牛乳', qty: 0, noBuy: { t: 1 } }, b = { id: 'b', name: '牛乳', qty: 2, want: { t: 2 } };
+  const m = mergeItems(a, [b], 100); assert.deepEqual([m.qty, !!m.want, 'noBuy' in m], [2, true, false]);
+  assert.deepEqual(mergeItems(a, [{ ...a, id: 'c' }], 100).noBuy, { t: 100 });
 });
 
 console.log(`${pass} passed, ${fail} failed (total ${pass + fail})`);
