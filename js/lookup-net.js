@@ -3,7 +3,7 @@
 //  - 楽天は直列キュー+最小間隔(約1リクエスト/秒の制限に合わせる)。429/503 は1回だけ待って再試行
 //  - 結果は端末内(localStorage)に保存: 見つかった名前は長く、見つからなかった結果は短く。上限件数あり。通信の失敗は保存しない
 import { normalizeScan, classify, noLookup, sourcePlan } from './lookup-code.js';
-import { pickRakuten, offName, bookName, gbooksName } from './lookup-name.js';
+import { pickRakuten, pickProduct, offName, bookName, gbooksName } from './lookup-name.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 86400000;
@@ -73,6 +73,15 @@ export function createLookup(opt = {}) {
     async rakuten(code) {
       if (!rk.applicationId || !rk.accessKey) return { st: 'skip' };
       const u = `https://openapi.rakuten.co.jp/ichibams/api/IchibaItem/Search/20260701?applicationId=${encodeURIComponent(rk.applicationId)}&accessKey=${encodeURIComponent(rk.accessKey)}&format=json&formatVersion=2&hits=10&keyword=${code}`;
+      // 先に製品データベース(名前が整っていて、容量や長さまで入る)。なければ・失敗すれば、今までの出品検索
+      let dbFailed = false;
+      if (!/^(97[89]|491)/.test(code)) { // 本・雑誌は製品データベースの対象外
+        const p = `https://openapi.rakuten.co.jp/ichibaproduct/api/Product/Search/20250801?applicationId=${encodeURIComponent(rk.applicationId)}&accessKey=${encodeURIComponent(rk.accessKey)}&format=json&formatVersion=2&productCode=${code}`;
+        try {
+          const name = await queue(async () => { const r = await json(p, 6000); if (r.status === 429 || r.status >= 500) dbFailed = true; return r.ok ? pickProduct(await r.json(), code) : ''; });
+          if (name) return { st: 'ok', name };
+        } catch { dbFailed = true; }
+      }
       return queue(async (ping) => {
         let r = await json(u, 6000);
         if (r.status === 429 || r.status === 503) { await wait(1500); ping(); r = await json(u, 6000); } // 1回だけ待って再試行
@@ -81,6 +90,7 @@ export function createLookup(opt = {}) {
         const j = await r.json();
         const items = (j.Items || j.items || []).map((x) => x.Item || x.item || x);
         const out = {}, name = pickRakuten(items, code, { out });
+        if (!name && dbFailed) return { st: 'err' }; // 片方が調べられていないので「登録なし」とは覚えない
         return { st: 'ok', name, approx: !!out.approx };
       });
     },
