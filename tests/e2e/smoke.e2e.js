@@ -89,13 +89,19 @@ async function main(base) {
   await page.click('#tabs [data-tab=ai]'); await page.waitForTimeout(200); ok((await page.textContent('#view')).length > 20, '29 おしらせタブ');
   await page.click('#tabs [data-tab=family]');
   const ft = await page.textContent('#view');
-  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v30/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v30)');
+  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v31/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v31)');
   // 期限: 使い切った品を「買った」→ 古い期限は残らない。購入日は今日(端末の日付)
   await page.evaluate((old) => { const a = JSON.parse(localStorage.getItem('hs-items')); a.push({ id: 'i-old', name: '古い納豆', qty: 0, minQty: 1, category: '食品', location: '冷蔵庫', expiry: old }); localStorage.setItem('hs-items', JSON.stringify(a)); localStorage.setItem('hs-autoexp', '0'); }, iso(new Date(+today - 5 * DAY)));
   await page.reload(); await page.waitForSelector('#tabs [data-tab=shop]'); await page.click('#tabs [data-tab=shop]');
   await page.click('[aria-label^="古い納豆を買った"]'); await page.waitForTimeout(300);
   const nt = (await L.items(page)).find((i) => i.id === 'i-old');
   ok(nt.qty === 1 && !nt.expiry && nt.boughtAt === iso(new Date()), `30a 「買った」で古い期限が消え、購入日は今日 ${nt.expiry}/${nt.boughtAt}`);
+  ok(nt.lastAdd?.via === 'buy', '30b 「買った」の印が残る');
+  await page.evaluate(() => localStorage.setItem('hs-test', '1')); await page.reload(); await page.waitForSelector('#addnav');
+  await page.evaluate(() => window.__hsAsUser({ uid: 'local', name: 'この端末' }));
+  await page.click('#addnav'); await page.fill('#f-n', '古い納豆'); await page.waitForTimeout(100);
+  ok(/「買った」で足しています/.test(await page.textContent('#f-dup')), '30c 自分が「買った」直後の追加は注意する');
+  await page.click('#cx'); await shut(page);
   ok(!errs.length, `31 ページエラー0 ${errs}`);
   ok(!bad.length, `32 404なし ${bad}`);
   await br.close();

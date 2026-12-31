@@ -46,7 +46,7 @@ const myName = () => (lsGet('hs-nick') || '').trim().slice(0, 20) || shortName(m
 function stampAdd(old, next, opts) {
   if (opts?.skip) return next;
   const d = Math.round((+next.qty || 0) - (old ? +old.qty || 0 : 0));
-  if (d > 0) return { ...next, noBuy: false, lastAdd: { t: Date.now(), by: myName(), u: String(meUser()?.uid || ''), n: d } };
+  if (d > 0) return { ...next, noBuy: false, lastAdd: { t: Date.now(), by: myName(), u: String(meUser()?.uid || ''), n: d, ...(opts?.via ? { via: opts.via } : {}) } };
   return old?.lastAdd && !next.lastAdd ? { ...next, lastAdd: old.lastAdd } : next;
 }
 const DUP_DAYS = [3, 7, 14, 30];
@@ -74,14 +74,20 @@ function addNote(it, now = Date.now()) {
   else if (it.updatedBy && +it.updatedAt > 0) { t = +it.updatedAt; by = shortName(it.updatedBy) || '家族'; mine = !!u && it.updatedBy === u.name; weak = true; }
   else return null;
   if (now - t > dupDays() * 864e5) return null;
-  const ago = agoJa(t, now), q = it.qty, strong = !mine && !weak && now - t <= 7 * 864e5;
+  const ago = agoJa(t, now), q = it.qty;
+  // 「買った」で足してから48時間以内は、同じ買い物をもう一度足そうとしている可能性が高い(自分の操作でも強く知らせる)
+  if (la?.via === 'buy' && now - t <= 48 * 36e5) {
+    const who = mine ? '自分' : `${by}さん`;
+    return { mine, weak, strong: true, bought: true, ago, by: mine ? '自分' : by, n, short: `${who}が「買った」で足し済み(${ago})`, text: `${who}が${withNi(ago)}「買った」で足しています(${n ? `+${n}・` : ''}いま${q}個)。同じ買い物ではありませんか?` };
+  }
+  const strong = !mine && !weak && now - t <= 7 * 864e5;
   const text = weak ? (mine ? `最後に変更したのは自分です(${ago})。いま${q}個。` : `最後に変更したのは${by}さんです(${ago})。いま${q}個。重複していませんか?`)
     : mine ? `${withNi(ago)}自分が追加しています(${n ? `+${n}・` : ''}いま${q}個)。` : `${withNi(ago)}${by}さんが追加しています(${n ? `+${n}・` : ''}いま${q}個)。重複していませんか?`;
   const short = weak ? `最後の変更: ${mine ? '自分' : `${by}さん`}(${ago})` : `${mine ? '自分' : `${by}さん`}が${withNi(ago)}追加${n ? `(+${n})` : ''}`;
   return { mine, weak, strong, text, short, ago, by: mine ? '自分' : by, n };
 }
 // 確認なしスキャンで確認に回す「重複の疑い」: 他の人が期間内に追加した記録(lastAdd)がある品。自分の追加・古い品の代用(weak)は対象にしない
-const dupSuspect = (it) => { const n = addNote(it); return !!n && !n.mine && !n.weak; };
+const dupSuspect = (it) => { const n = addNote(it); return !!n && (n.bought || (!n.mine && !n.weak)); };
 // 品目の編集ダイアログに出す、見るだけの「最後に追加」(期間・オン/オフの設定に関係なく、クラウドで lastAdd があるとき)
 const lastLine = (it) => { const la = it?.lastAdd; if (!la || !(+la.t > 0) || !dupActive()) return ''; return `最後に追加: ${agoJa(+la.t)} ${la.u === meUser()?.uid ? '自分' : `${la.by || '家族'}さん`}${+la.n ? `(+${+la.n})` : ''}`; };
 const noteHtml = (n) => (n ? `<div class="dupn${n.strong ? ' strong' : ''}" role="note"><span class="dupi" aria-hidden="true">${n.strong ? '⚠' : 'ℹ'}</span><span>${esc(n.text)}</span></div>` : '');
@@ -553,7 +559,7 @@ async function restock(old, next) {
     const r = autoExp() ? autoPred(await predictSafe({ name: next.name, category: next.category, sub: next.sub, location: next.location })) : null;
     if (r) putExpiry(next, { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() });
   }
-  return saveQty(old, next);
+  return saveQty(old, next, { via: 'buy' }); // 帰宅後の取り込みで二重に足さないよう、「買った」の印を残す
 }
 
 // 買い物: 「買った」を押した品はその場に残して(取り消し線)、押し間違いはすぐ戻せる。タブを離れると消える
@@ -1955,7 +1961,7 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v30'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v31'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;
