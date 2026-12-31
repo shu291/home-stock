@@ -720,13 +720,13 @@ function renderFamily(v) {
   <fieldset class="rds" id="dw-days"><legend>知らせる期間</legend>${DUP_DAYS.map((n) => `<label class="rdo"><input type="radio" name="dwd" value="${n}" ${dupDays() === n ? 'checked' : ''}><span class="rdt"><b>${n}日以内</b></span></label>`).join('')}</fieldset>
   <label for="dw-nick">家族の中での呼び名(任意)</label><input id="dw-nick" maxlength="20" autocomplete="off" enterkeyhint="done" value="${esc(lsGet('hs-nick') || '')}" placeholder="空なら「${esc(shortName(state.user?.name) || '家族')}」と表示"><p class="sub">家族に「◯◯さんが追加」と表示される名前です。${cloud ? '' : 'いまは1人で使っているので、注意は出ません(家族で共有すると出ます)。'}</p></div>
   <div class="card"><h3>データの書き出し</h3><p class="sub">いまの在庫(${items.length}件)を、表計算ソフトなどで開けるファイルに保存します。</p><div class="row"><button class="b grow" id="ex-csv">CSV</button><button class="b grow" id="ex-json">JSON</button></div></div>
-  <div class="card" id="xp"><h3>期限の予測</h3><label class="swl"><input type="checkbox" id="ae" ${autoExp() ? 'checked' : ''}><span>期限が書いていないとき、予測で自動入力する</span></label>
+  <details class="card" id="xp"><summary>期限の予測の設定</summary><label class="swl"><input type="checkbox" id="ae" ${autoExp() ? 'checked' : ''}><span>期限が書いていないとき、予測で自動入力する</span></label>
   <fieldset class="rds" id="xst"><legend>予測のきびしさ</legend>${STRICT.map(([k, t, d]) => `<label class="rdo"><input type="radio" name="xst" value="${k}" ${strictLv() === k ? 'checked' : ''}><span class="rdt"><b>${t}</b><span class="rdd">${d}</span><span class="rdd">入る量: <b>${HOWMANY[k]}</b>${COVER[k] ? `(${COVER[k]})` : ''}</span></span></label>`).join('')}</fieldset>
   <p class="sub">予測は標準的な期間にもとづく目安です。パッケージの表示と同じとは限らず、「おおよそ」「目安」は特に外れやすい予測です。パッケージの表示があれば必ずそちらを使ってください。この設定はこの端末だけのものです。「予測で入れる」ボタンは、この設定に関わらず、いちばんゆるい段階まで試します。</p>
   <button type="button" class="b wide" id="xbulk">期限が未設定の品に、まとめて予測を入れる</button>
-  <h4 class="xh">予測の的中率</h4><div id="xs" role="status"></div><p class="sub">予測・前回の期限を、実際の日付に直した品と、「合っていた」を押した品の結果です(この端末だけの記録)。段階ごとに分けて数えます。目安を確かめるための記録で、精度を保証するものではありません。「長すぎ」は、予測が実際より長かった誤りです。</p><button class="b" id="xs-reset">記録をリセット</button></div>
-  <div class="card"><h3>アプリのバージョン</h3><p class="sub">いまの版: <b>${APP_VERSION}</b>。更新されないときは、下のボタンで、この端末に覚えさせた古い版を消して、最新を取り直します(在庫のデータは消えません)。</p><button class="b" id="upd-now">最新版に更新する</button></div>
-  <div class="card"><h3>レシートの修正の学習</h3><p class="sub">レシートの読み間違いを直すと、この端末が覚えて、次から自動で直します(この端末の中だけに保存されます)。覚えた数: <span id="fxn">${fixLoad().length}</span>件</p><button class="b" id="fx-reset" ${fixLoad().length ? '' : 'disabled'}>修正の学習をリセット</button></div>
+  <h4 class="xh">予測の的中率</h4><div id="xs" role="status"></div><p class="sub">予測・前回の期限を、実際の日付に直した品と、「合っていた」を押した品の結果です(この端末だけの記録)。段階ごとに分けて数えます。目安を確かめるための記録で、精度を保証するものではありません。「長すぎ」は、予測が実際より長かった誤りです。</p><button class="b" id="xs-reset">記録をリセット</button></details>
+  <details class="card"><summary>アプリの版と更新</summary><p class="sub">いまの版: <b>${APP_VERSION}</b>。更新されないときは、下のボタンで、この端末に覚えさせた古い版を消して、最新を取り直します(在庫のデータは消えません)。</p><button class="b" id="upd-now">最新版に更新する</button></details>
+  <details class="card"><summary>レシートの修正の学習</summary><p class="sub">レシートの読み間違いを直すと、この端末が覚えて、次から自動で直します(この端末の中だけに保存されます)。覚えた数: <span id="fxn">${fixLoad().length}</span>件</p><button class="b" id="fx-reset" ${fixLoad().length ? '' : 'disabled'}>修正の学習をリセット</button></details>
   ${cloud ? '<div class="danger"><button class="b" id="out">ログアウト</button></div>' : ''}`;
   const copy = (t, m) => (navigator.clipboard?.writeText(t) ?? Promise.reject()).then(() => toast(m), () => toast('コピーできませんでした。コードを長押しして選んでください'));
   $('#out')?.addEventListener('click', () => store.signOut());
@@ -761,17 +761,17 @@ function renderFamily(v) {
 }
 
 function renderImport(v) {
-  v.innerHTML = `<h2>まとめて追加</h2>${acb()}<p class="sub" style="margin:0">追加先を選ぶと、バーコード・レシート・貼り付け・期限の写真の品がその場所・分類に入ります(選ばない項目は自動で分類)。</p><div class="card"><h3>バーコードで追加</h3><p class="sub">商品のバーコードをカメラで読むだけで追加できます。一度登録した商品は、次から数量が増えます。家族にも共有されます。</p><button class="b p" id="bc">バーコードを読む</button></div>
-  <div class="card"><h3>📷 期限だけ撮って追加</h3><p class="sub">キッチンで1つずつ手に取る流れ向けです。① 期限(日付)の印字を撮る → ② どの品かを選ぶ(バーコード・名前・在庫から) → ③ 保存。続けて次の品へ進めます。</p><button class="b p" id="xf-go">期限を撮る</button></div>
-  <div class="card"><h3>⏰ 期限をまとめて入れる</h3><p class="sub">期限が未設定の品を1品ずつ出します。「撮る・予測を使う・入力・スキップ」から選ぶだけです。上の追加先で場所や分類を選ぶと、その品だけに絞れます。</p><p class="sub" id="xrn" role="status"></p>
-  <div class="row" style="flex-wrap:wrap"><button class="b p grow wrapb" id="xr-go" style="flex:1 1 45%">1品ずつ入れる</button><button class="b grow wrapb" id="xr-bulk" style="flex:1 1 45%">予測でまとめて入れる</button></div></div>
-  <div class="card"><h3>レシートを撮って追加</h3><p class="sub">端末の中で文字を読み取ります(画像は送信されません)。読み間違いは、写真を見ながら直してから登録します。</p>
-  <div class="sub" id="mdl"></div><ul class="tips"><li>明るい場所で撮る</li><li>レシートを平らにして、真上から撮る</li><li>自分の影が入らないようにする</li></ul>
-  <div class="row"><label class="b p filebtn grow">カメラで撮る<input type="file" id="rcc" accept="image/*" capture="environment" class="vh"></label><label class="b filebtn grow">アルバムから選ぶ<input type="file" id="rc" accept="image/*" multiple class="vh"></label></div><div id="rcs"></div></div>
+  v.innerHTML = `<h2 class="vh">まとめて追加</h2>${acb()}
+  <div class="card"><button class="b p wide big1" id="bc">▥ バーコードで追加</button><p class="sub">読むだけで追加。登録済みの品は数が増えます。</p></div>
+  <div class="card"><h3>レシートを撮って追加</h3>
+  <div class="row"><label class="b p filebtn grow">カメラで撮る<input type="file" id="rcc" accept="image/*" capture="environment" class="vh"></label><label class="b filebtn grow">アルバムから選ぶ<input type="file" id="rc" accept="image/*" multiple class="vh"></label></div><div id="rcs"></div>
+  <div class="sub" id="mdl"></div><details class="other"><summary>うまく撮るコツ</summary><ul class="tips"><li>明るい場所で撮る</li><li>レシートを平らにして、真上から撮る</li><li>自分の影が入らないようにする</li></ul><p class="sub">端末の中で文字を読み取ります(画像は送信されません)。読み間違いは、写真を見ながら直してから登録します。</p></details></div>
+  <div class="card"><h3>期限を入れる</h3><p class="sub" id="xrn" role="status"></p>
+  <div class="row" style="flex-wrap:wrap"><button class="b p grow wrapb" id="xr-go" style="flex:1 1 45%">1品ずつ入れる</button><button class="b grow wrapb" id="xr-bulk" style="flex:1 1 45%">予測でまとめて</button><button class="b grow wrapb" id="xf-go" style="flex:1 1 100%">📷 期限を撮って追加</button></div></div>
   ${gmailAvailable ? `<div class="card"><h3>Gmailの注文メールから追加</h3><p class="sub">Amazon・楽天の注文確認メールを読み取ります(読み取り専用)。</p>
   <div class="grid2"><select id="gk" aria-label="お店"><option value="amazon">Amazon</option><option value="rakuten">楽天市場</option></select><select id="gm" aria-label="期間"><option value="1">過去1か月</option><option value="3" selected>過去3か月</option><option value="12">過去1年</option></select></div>
   <button class="b p" id="gb" style="margin-top:8px">読み取る</button><div class="sub" id="gs" role="status"></div></div>` : ''}
-  <div class="card"><h3>注文メールの文章から追加</h3><p class="sub">注文履歴ページや購入メールの本文をそのまま貼り付けます。</p><textarea id="tx" rows="4" aria-label="貼り付ける文章"></textarea><button class="b" id="tb" style="margin-top:8px">読み取る</button></div>`;
+  <details class="card" id="pst"><summary>注文メールの文章を貼って追加</summary><p class="sub">注文履歴ページや購入メールの本文をそのまま貼り付けます。</p><textarea id="tx" rows="4" aria-label="貼り付ける文章"></textarea><button class="b" id="tb" style="margin-top:8px">読み取る</button></details>`;
   const mdl = $('#mdl');
   if (!ocrReady()) {
     mdl.innerHTML = '初回だけ、読み取り用のデータ(約34MB)をダウンロードします。Wi-Fiでの利用をおすすめします。<br><button type="button" class="b" id="mdlb">いま準備する</button>';
@@ -1991,7 +1991,7 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v33'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v34'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;
