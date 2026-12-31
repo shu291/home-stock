@@ -139,6 +139,9 @@ export function mergeItems(keep, others, now = Date.now()) {
   const ex = all.map((x) => x.expiry).filter(Boolean).sort()[0]; if (ex) out.expiry = ex;
   const bt = all.map((x) => x.boughtAt).filter(Boolean).sort().pop(); if (bt) out.boughtAt = bt;
   const keys = [...new Set(all.flatMap((x) => x.srcKeys || []))]; if (keys.length) out.srcKeys = keys;
+  // 「メモした品」はどれかにあれば引き継ぐ。「もう買わない」は全部に付いているときだけ残す
+  const want = all.find(isWanted)?.want; if (want) out.want = { ...want, t: now }; else delete out.want;
+  if (all.every(isNoBuy)) out.noBuy = { t: now }; else delete out.noBuy;
   const log = cleanLog(all.flatMap((x) => cleanLog(x.log, now))); delete out.log; if (log.length) out.log = log;
   return out;
 }
@@ -216,7 +219,9 @@ export function autoClassify(item, items = [], opts = {}) {
 }
 
 // 足りないか。買い足しラインがある品はその数以下。ラインが無い品は使い切ったら(「もう買わない」= noBuy を除く)
-export const isLow = (i) => (+i.minQty > 0 ? +i.qty <= +i.minQty : (+i.qty || 0) <= 0 && !i.noBuy);
+// noBuy: {t}「もう買わない」にした時刻。そのあと数が増えていれば(noBuy を知らない古い版の端末でも)無効
+export const isNoBuy = (i) => !!i.noBuy && !(+i.lastAdd?.t > +i.noBuy.t);
+export const isLow = (i) => (+i.minQty > 0 ? +i.qty <= +i.minQty : (+i.qty || 0) <= 0 && !isNoBuy(i));
 
 // 買い物リストに自分で足した品(want: {t, by})。そのあと数が増えていれば(古い版の端末で足した場合も)買い済み
 export const isWanted = (i) => !!i.want && !(+i.lastAdd?.t > +i.want.t);

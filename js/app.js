@@ -6,7 +6,7 @@ import { scan, makeGuard, lookupName, canonCode } from './barcode.js';
 import { CATS, LOCS, LEGACY_CATEGORY, canonCategory, canonLocation, catInfo, locInfo, categoryOptions, subOptions, locationOptions as baseLocationOptions } from './taxonomy.js';
 import { createSync, parseLayout, locKey, roomKind, spotKind } from './floorplan.js';
 import { guessClass } from './category.js';
-import { plan, daysLeft, expiryDays, withLog, autoClassify, isLow, isWanted, EXPIRY_DAYS, MIN_EVENTS, MIN_SPAN_DAYS } from './optimize.js';
+import { plan, daysLeft, expiryDays, withLog, autoClassify, isLow, isWanted, isNoBuy, EXPIRY_DAYS, MIN_EVENTS, MIN_SPAN_DAYS } from './optimize.js';
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -15,6 +15,7 @@ const SRC = { amazon: 'Amazon', rakuten: '楽天', receipt: 'レシート', past
 let store, state = { user: null, household: null }, items = [], unsub = null, lastSig = '', syncMsg = '';
 let sync = createSync(async () => {}), layoutUnsub = null, layoutHid = null, layoutReady = false, layoutErr = false, pendI = false, pendL = false, lastLKey = '', lv = 0; // 間取り(sync.layout が画面用の補正済みの間取り)
 let tab = 'stock', q = '', filterKey = ''; // 在庫一覧の検索語と、要約チップの絞り込み('' / 'low' / 'exp')
+let loaded = false; // いまの家の品目が一度届いたか
 let draft = []; // 取り込み確認中の候補
 let receipts = []; // 確認中のレシートごとの {store, date, total, tax, adjust}。draft の rid が添字
 
@@ -47,7 +48,11 @@ function stampAdd(old, next, opts) {
   if (opts?.skip) return next;
   const d = Math.round((+next.qty || 0) - (old ? +old.qty || 0 : 0));
   if (d > 0) delete (next = { ...next }).want; // 足したら「メモした品」から外れる
-  if (d > 0) return { ...next, noBuy: false, lastAdd: { t: Date.now(), by: myName(), u: String(meUser()?.uid || ''), n: d, ...(opts?.via ? { via: opts.via } : {}) } };
+  if (d > 0) {
+    const t = Date.now(), rec = { ...next, lastAdd: { t, by: myName(), u: String(meUser()?.uid || ''), n: d, ...(opts?.via ? { via: opts.via } : {}) } };
+    if (opts?.keepNoBuy && rec.noBuy) rec.noBuy = { t }; else delete rec.noBuy;
+    return rec;
+  }
   return old?.lastAdd && !next.lastAdd ? { ...next, lastAdd: old.lastAdd } : next;
 }
 const DUP_DAYS = [3, 7, 14, 30];
@@ -279,7 +284,13 @@ function render() {
   if (state.household && tab === 'stock' && (items.length || viewMode === 'plan') && $('#lst') && $('#q')) return renderList();
   if (!state.user) return (v.innerHTML = `<div class="empty"><p>家族みんなで使う在庫管理</p>${JOIN ? '<p class="sub">家族に誘われています。ログインすると、参加の画面に進みます。</p>' : ''}<button class="b p" id="login">Googleでログイン</button></div>`, $('#login').onclick = () => store.signIn());
   if (!state.household) return renderSetup(v);
+  if (!loaded) { destroyPlan(); return (v.innerHTML = '<div class="empty" role="status">読み込み中…</div>'); }
+  // 7) 家族の更新で同じ画面を描き直しても、入力中の文章と折りたたみの開閉は残す
+  const same = v.dataset.tab === tab, typed = same ? ['#tx', '#jc2'].map((s) => [s, $(s)?.value]) : [], opened = same ? [...v.querySelectorAll('details')].map((d) => d.open) : [];
   ({ stock: renderStock, shop: renderShop, ai: renderAi, import: renderImport, family: renderFamily })[tab](v);
+  v.dataset.tab = tab;
+  v.querySelectorAll('details').forEach((d, n) => { if (n < opened.length) d.open = opened[n]; });
+  for (const [s, val] of typed) if (val && $(s)) $(s).value = val;
 }
 
 function renderSetup(v) {
@@ -429,6 +440,7 @@ function renderStock(v) {
   renderList();
 }
 // 品目の行のボタン(編集・数量・−/＋)。在庫の一覧と、間取りの収納場所のシートで共通。操作したら true
+const zeroedAt = new Map(); // − で 0 個にした時刻
 function rowAction(t) {
   const row = t.closest('.it'), it = row && items.find((x) => x.id === row.dataset.id); if (!it) return false;
   if (t.dataset.edit !== undefined) editDialog(it);
@@ -437,9 +449,11 @@ function rowAction(t) {
     const qty = Math.max(0, it.qty + +t.dataset.d); if (qty === it.qty) return true;
     hold.until = Date.now() + 6000;
     const next = { ...it, qty };
-    if (it.qty <= 0 && expiryDays(it, Date.now()) < 0) putExpiry(next, {});
+    if (qty === 0) zeroedAt.set(it.id, Date.now());
+    const drop = it.qty <= 0 && expiryDays(it, Date.now()) < 0 && !(Date.now() - zeroedAt.get(it.id) < 60000); // 押し間違いを戻す＋では消さない
+    if (drop) putExpiry(next, {});
     saveQty(it, next).catch(() => {});
-    toast(`${it.name}: ${it.qty} → ${qty}${!isLow(it) && isLow({ ...it, qty }) ? '(買い物リストに入れました)' : ''}`, () => save(it));
+    toast(`${it.name}: ${it.qty} → ${qty}${!isLow(it) && isLow({ ...it, qty }) ? '(買い物リストに入れました)' : ''}${drop ? '(古い期限を消しました)' : ''}`, () => save(it));
   }
   return true;
 }
@@ -557,13 +571,15 @@ addEventListener('storage', (e) => { if (e.key === 'hs-layout') reloadLocalLayou
 try { if (localStorage.getItem('hs-test') === '1') window.__hsLayoutReload = reloadLocalLayout; } catch {}
 
 // 買い足した保存。使い切っていた品の期限は前の品のものなので消し、自動予測がオンなら入れ直す
-async function restock(old, next) {
-  if (old.qty <= 0 && old.expiry) {
-    putExpiry(next, {});
-    const r = autoExp() ? autoPred(await predictSafe({ name: next.name, category: next.category, sub: next.sub, location: next.location })) : null;
-    if (r) putExpiry(next, { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() });
-  }
-  return saveQty(old, next, { via: 'buy' }); // 帰宅後の取り込みで二重に足さないよう、「買った」の印を残す
+function restock(old, next) {
+  const stale = old.qty <= 0 && !!old.expiry;
+  if (stale) putExpiry(next, {});
+  const saved = saveQty(old, next, { via: 'buy' }); // 帰宅後の取り込みで二重に足さないよう、「買った」の印を残す
+  if (stale && autoExp()) predictSafe({ name: next.name, category: next.category, sub: next.sub, location: next.location }).then((p) => {
+    const r = autoPred(p), cur = items.find((x) => x.id === old.id);
+    if (r && cur && cur.qty > 0 && !cur.expiry) save(putExpiry({ ...cur }, { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() })).catch(() => {}); // 取り消し済み(期限が戻っている)なら何もしない
+  });
+  return saved;
 }
 
 // 買い物: 「買った」を押した品はその場に残して(取り消し線)、押し間違いはすぐ戻せる。タブを離れると消える
@@ -580,7 +596,7 @@ function renderShop(v) {
   const byCat = (rows) => rows.sort((a, b) => order(a.i) - order(b.i) || a.i.name.localeCompare(b.i.name, 'ja')); // 売り場を回りやすいように分類の順
   const want = items.filter(isWanted), low = items.filter((i) => isLow(i) && !isWanted(i));
   const secs = [byCat(want.map((i) => ({ i }))), byCat(low.filter((i) => i.minQty > 0).map((i) => ({ i }))), byCat(low.filter((i) => !(i.minQty > 0)).map((i) => ({ i }))),
-    getPlan().soonOut.filter((x) => !isLow(x.item) && !isWanted(x.item) && !x.item.noBuy).map((x) => ({ i: x.item, days: x.days }))];
+    getPlan().soonOut.filter((x) => !isLow(x.item) && !isWanted(x.item) && !isNoBuy(x.item)).map((x) => ({ i: x.item, days: x.days }))];
   for (const [id, m] of shopDone) { const cur = items.find((x) => x.id === id); if (cur && !secs.flat().some((r) => r.i.id === id)) secs[m.sec].splice(Math.min(m.idx, secs[m.sec].length), 0, { i: cur }); }
   const row = ({ i, days }, sec, idx) => {
     const dn = shopDone.get(i.id), nm = `<div class="nm"><span aria-hidden="true">${catOf(i) ? catInfo(catOf(i)).icon : UNCAT.icon}</span> ${esc(i.name)}</div>`;
@@ -605,7 +621,7 @@ function renderShop(v) {
   el.querySelectorAll('[data-more]').forEach((b) => (b.onclick = () => { const i = find(b.dataset.more); saveQty(i, { ...i, qty: i.qty + 1 }, { via: 'buy' }).catch(() => {}); }));
   el.querySelectorAll('[data-nobuy]').forEach((b) => (b.onclick = () => {
     const i = find(b.dataset.nobuy);
-    save({ ...i, noBuy: true }).catch(() => {}); toast(`「${i.name}」を買い物リストから外しました`, () => save(i));
+    save({ ...i, noBuy: { t: Date.now() } }).catch(() => {}); toast(`「${i.name}」を買い物リストから外しました`, () => save(i));
   }));
   el.querySelectorAll('[data-unwant]').forEach((b) => (b.onclick = () => {
     const i = find(b.dataset.unwant), { want, memo: onlyMemo, ...rest } = i;
@@ -618,9 +634,9 @@ function renderShop(v) {
 function addWant(name) {
   const ex = items.find((i) => norm(i.name) === norm(name)), want = { t: Date.now(), by: store.mode === 'cloud' ? myName() : '' };
   shopDone.delete(ex?.id);
-  if (ex) { save({ ...ex, want, noBuy: false }).catch(() => {}); return toast(`「${ex.name}」をメモしました(いま ${ex.qty}個)`, () => save(ex)); }
+  if (ex) { const { noBuy, ...rest } = ex; save({ ...rest, want }).catch(() => {}); return toast(`「${ex.name}」をメモしました(いま ${ex.qty}個)`, () => save(ex)); }
   const r = autoClassify({ name, category: '', location: '' }, items, { locs: locationOptions(items) });
-  const rec = { id: newId(), name, qty: 0, category: r.category, ...(r.sub ? { sub: r.sub } : {}), location: r.location, minQty: 0, buyQty: 1, expiry: '', source: 'manual', want, memo: true };
+  const rec = { id: newId(), name, qty: 0, category: r.category, ...(r.sub ? { sub: r.sub } : {}), location: r.location, minQty: 0, buyQty: 1, expiry: '', source: 'manual', want, memo: true, ...(r.category || r.location ? { auto: true } : {}) };
   save(rec).catch(() => {}); toast(`「${name}」をメモしました`, () => store.remove(rec.id));
 }
 
@@ -1878,7 +1894,7 @@ function editDialog(it, memo, focus) {
   <div data-grp="class"><div class="grid2"><div><label for="f-c">カテゴリ</label><select id="f-c"></select></div><div><label for="f-s">小分類</label><select id="f-s"></select></div><div><label for="f-l">置き場所</label><select id="f-l"></select></div></div><div class="sub" id="f-h" role="status"></div></div>
   <div data-grp="stock" class="grid2"><div><label for="f-m">買い足しライン(この数になったら買い物リストに出す)</label><input id="f-m" type="number" inputmode="numeric" min="0" value="${x.minQty || 0}"></div>
   <div><label for="f-b">買うときの個数</label><input id="f-b" type="number" inputmode="numeric" min="1" value="${x.buyQty || 1}"></div></div>
-  <label class="nbuy"><input type="checkbox" id="f-nb"${x.noBuy ? ' checked' : ''}> なくなっても買い物リストに出さない(ラインが0のとき)</label>
+  <label class="nbuy"><input type="checkbox" id="f-nb"${isNoBuy(x) ? ' checked' : ''}> なくなっても買い物リストに出さない(ラインが0のとき)</label>
   <div data-grp="expiry" id="f-ex"></div></details>
   <div class="btns" style="margin-top:12px">${it ? '' : '<button type="button" class="b" id="again" style="order:2">続けて追加</button>'}<button type="submit" class="b p grow" id="ok" style="order:3">${it ? '保存' : '追加'}</button><button type="button" class="b" id="cx" style="order:1">やめる</button></div>
   ${it ? '<div class="danger"><button type="button" class="b d" id="del" style="width:100%">この品目を削除</button></div>' : ''}</form>`; // Tab順は 続けて追加→追加→やめる(見た目は やめる・続けて追加・追加)
@@ -1922,13 +1938,13 @@ function editDialog(it, memo, focus) {
       saveQty(ex, next).catch(() => {}); if (auto) undo = () => save(ex);
     } else {
       const rec = { ...x, name, qty, minQty: +$('#f-m').value || 0, buyQty: +$('#f-b').value || 1, category: v.category, location: v.location };
-      if ($('#f-nb').checked) rec.noBuy = true; else delete rec.noBuy;
+      if ($('#f-nb').checked) rec.noBuy = { t: Date.now() }; else delete rec.noBuy;
       putExpiry(rec, S);
       if (it && estSrc(it.expirySrc)) { if (S.confirmed) xsJudge(it, null); else if (S.date && (S.src === '手入力' || S.src === '写真')) xsJudge(it, S.date); } // 予測の的中率の記録
       if (v.sub) rec.sub = v.sub; else delete rec.sub;
       if (v.auto) rec.auto = true; else delete rec.auto; // 自動の候補をそのまま使った場合だけ「自動」の印(手で選んだ値・追加先の値には付けない)
       if (!it && auto) rec.id = newId();
-      saveQty(it || null, rec).catch(() => {}); // 送信は待たない(オフラインでも閉じる)。失敗は toast で知らせる
+      saveQty(it || null, rec, { keepNoBuy: true }).catch(() => {}); // 送信は待たない(オフラインでも閉じる)。失敗は toast で知らせる
       wh = rec.location; if (!it && auto) undo = () => store.remove(rec.id);
     }
     const note = auto ? `(期限は${tagOf('予測', auto.level)} ${dateJa(auto.date)})` : '';
@@ -1977,21 +1993,23 @@ document.addEventListener('focusin', (e) => { if (e.target.matches?.('input[type
 renderBars(); // 固定していた追加先があれば、ナビの＋の読み上げに反映
 (async () => {
   store = await createStore();
+  let curHid = null;
   await store.init((s) => {
     // すでに家がある人が別の家の誘いリンクで開いたら、参加の欄がある家族タブを出す
     if (!state.household && s.household && JOIN && JOIN !== s.household.id) tab = 'family';
     state = s; unsub?.(); unsub = null;
     const hid = s.household?.id ?? null; if (hid !== layoutHid) startLayout(hid);
+    if (hid !== curHid) { curHid = hid; items = []; lastSig = ''; shopDone.clear(); loaded = false; if ($('#dlg').open) $('#dlg').close(); $('#view').innerHTML = ''; }
     if (s.household) unsub = store.subscribe((a, m) => {
-      pendI = !!m?.pending; setPend();
+      pendI = !!m?.pending; setPend(); loaded = true;
       const sig = JSON.stringify(a);
       if (sig !== lastSig) { lastSig = sig; items = a; render(); } else $('#who').textContent = whoText();
-    }, (e) => { syncMsg = ' ・ ⚠同期エラー'; toast(`同期できません: ${e.code || e.message}`); render(); });
+    }, (e) => { loaded = true; syncMsg = ' ・ ⚠同期エラー'; toast(`同期できません: ${e.code || e.message}`); render(); });
     render();
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v35'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v36'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;
