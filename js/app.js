@@ -296,6 +296,7 @@ function renderSetup(v) {
 // ---------- 在庫の一覧 ----------
 // −/＋ を押した直後は並び順を保つ(押した品が「残りわずか」で先頭へ飛び、次のタップが別の品に当たるのを防ぐ)。subOrder: 固定中の小分類の順
 let hold = { until: 0, ids: [], subOrder: new Map() };
+let toolsOpen = false; // 並び替えの行は、ふだんは畳んで一覧を広く見せる
 let tmpClosed = new Set(); // 絞り込み中に開閉した見出し(保存しない。絞り込みが変わると戻る)
 const FILTERS = [['', 'all', 'ぜんぶ'], ['low', 'low', '足りない'], ['exp', 'exp', '期限が近い']];
 const UNCAT = { name: '未分類', icon: '🏷️', color: 'gray' }, NOLOC = { name: '置き場所なし', icon: '📍' };
@@ -378,7 +379,7 @@ function groupHtml(g, n, ctx, closed) {
   const nx = g.items.filter(needsExp).length, xb = nx ? `<div class="gx"><button type="button" class="gxb" data-gx="${esc(g.key)}" data-gn="${g.none ? '1' : ''}" aria-label="${esc(g.name)}の、期限が未設定の${nx}品に期限を入れる"><span class="gxn">⏰ 期限なし ${nx}</span><span class="gxt">期限を入れる ›</span></button></div>` : '';
   const add = g.none ? '' : `<button type="button" class="gadd" data-gadd="${esc(g.key)}" aria-label="${esc(g.name)}に品を追加"><span aria-hidden="true">＋</span><span class="gat">追加</span></button>`;
   return `<section class="lg" style="${colors}"><div class="gw"><h3 class="gh"><button data-fold="${esc(g.key)}" aria-expanded="${!shut}" aria-controls="${id}"><span class="ic" aria-hidden="true">${g.icon}</span><span class="gn">${g.room ? `<span class="gpr">${esc(g.room)} › </span>` : ''}${esc(g.name)}<span class="ct">${g.items.length}品</span></span><span class="gr"><span class="bdg">${nl ? `<span class="hb low">足りない ${nl}</span>` : ''}${ne ? `<span class="hb exp">期限 ${ne}</span>` : ''}</span><span class="chev" aria-hidden="true">${CHEV}</span></span></button></h3>${add}</div>`
-    + `<div class="gbody" id="${id}" ${shut ? 'hidden' : ''}>${g.hint ? `<p class="gnote">${g.hint}</p>` : ''}${xb}${body}</div></section>`;
+    + `<div class="gbody" id="${id}" ${shut ? 'hidden' : ''}>${g.hint ? `<p class="gnote">${g.hint}</p>` : ''}${body}${xb}</div></section>`;
 }
 
 function renderStock(v) {
@@ -389,10 +390,10 @@ function renderStock(v) {
     $('#e-plan').onclick = () => { viewMode = 'plan'; lsSet('hs-view', viewMode); render(); };
     return;
   }
-  v.innerHTML = `<h2 class="vh">在庫一覧</h2><div class="srow"><div class="sw"><input id="q" type="search" enterkeyhint="search" placeholder="さがす(ひらがなでもOK)" aria-label="品名でさがす" autocomplete="off" value="${esc(q)}"><button class="x" id="qx" aria-label="入力を消す" ${q ? '' : 'hidden'}>×</button></div><button class="b" id="scan" aria-label="バーコードで追加">📷</button></div>
+  v.innerHTML = `<h2 class="vh">在庫一覧</h2><div class="srow"><div class="sw"><input id="q" type="search" enterkeyhint="search" placeholder="さがす(ひらがなでもOK)" aria-label="品名でさがす" autocomplete="off" value="${esc(q)}"><button class="x" id="qx" aria-label="入力を消す" ${q ? '' : 'hidden'}>×</button></div><button class="b" id="scan" aria-label="バーコードで追加">📷</button><button class="b" id="sortb" aria-controls="tools" aria-expanded="${toolsOpen}" aria-label="並び替えと、見出しの開閉">⇅<small>並び</small></button></div>
   <div class="sum" id="sum" role="group" aria-label="状態でしぼりこむ">${FILTERS.map(([f, c, l]) => `<button class="sc ${c}" data-f="${f}" aria-pressed="false"><span class="n"></span><span class="l">${l}</span></button>`).join('')}</div>
   <div class="seg" id="segw" role="group" aria-label="表示のしかた">${VIEWS.map(([k, t]) => `<button data-mode="${k}" aria-pressed="false">${t}</button>`).join('')}</div>
-  <div class="tools"><select id="srt" aria-label="並び替え">${SORTS.map(([k, t]) => `<option value="${k}">${t}</option>`).join('')}</select><button class="fold" id="foldall"></button></div>
+  <div class="tools" id="tools" hidden><select id="srt" aria-label="並び替え">${SORTS.map(([k, t]) => `<option value="${k}">${t}</option>`).join('')}</select><button class="fold" id="foldall"></button></div>
   <div class="filt" id="filt" hidden><span class="t" id="filt-t" role="status"></span><button class="b" data-clear>解除</button></div><div id="lst"></div><div id="fp" hidden></div>`;
   const reset = () => { hold.until = 0; tmpClosed = new Set(); };
   const clearAll = () => { q = filterKey = ''; $('#q').value = ''; $('#qx').hidden = true; reset(); renderList(); $('#sum [data-f=""]').focus({ preventScroll: true }); };
@@ -406,6 +407,7 @@ function renderStock(v) {
     renderList();
     const y = $('#sum').getBoundingClientRect().top + scrollY - 8; if (scrollY > y) scrollTo(0, Math.max(0, y)); // 一覧の先頭が見える所まで戻す
   };
+  $('#sortb').onclick = () => { toolsOpen = !toolsOpen; $('#sortb').setAttribute('aria-expanded', toolsOpen); $('#tools').hidden = !toolsOpen; };
   $('#srt').onchange = (e) => { sortKey = e.target.value; lsSet('hs-sort', sortKey); reset(); renderList(); };
   $('#foldall').onclick = () => {
     const bs = [...$('#lst').querySelectorAll('[data-fold]')], shut = !bs.every((b) => b.getAttribute('aria-expanded') === 'false');
@@ -461,7 +463,8 @@ function syncFoldBtn() {
 function renderList() {
   const plan = viewMode === 'plan';
   $('#segw').querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.mode === viewMode));
-  for (const e of ['.srow', '#sum', '.tools', '#lst']) $(e).hidden = plan; // 間取りには、検索・並び替え・要約チップは使わない
+  for (const e of ['.srow', '#sum', '#lst']) $(e).hidden = plan; // 間取りには、検索・並び替え・要約チップは使わない
+  $('#tools').hidden = plan || !toolsOpen; $('#sortb').classList.toggle('on', sortKey !== 'std'); // 並びが標準以外なら、ボタンに色を付けて分かるようにする
   $('#fp').hidden = !plan;
   if (plan) { $('#filt').hidden = true; return showPlan(); }
   if (planHost) { destroyPlan(); $('#fp').innerHTML = ''; }
@@ -1961,7 +1964,7 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v31'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v32'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;
