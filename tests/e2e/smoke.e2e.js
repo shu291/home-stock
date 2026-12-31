@@ -86,10 +86,18 @@ async function main(base) {
   ok(!!(await page.$(skip)) && /なくなった品/.test(await page.textContent('#view')), '28b ラインの無い品も0個で買い物に出る');
   await page.click(skip); await page.waitForTimeout(200); ok(!(await page.$(skip)), '28c 「もう買わない」で外れる');
   await page.click('#toast button'); await page.waitForTimeout(200); ok(!!(await page.$(skip)), '28d 元に戻す');
+  await page.fill('#wn', 'テストラップ'); await page.press('#wn', 'Enter'); await page.waitForTimeout(200);
+  ok(/メモした品/.test(await page.textContent('#view')) && !!(await page.$('[aria-label="テストラップをメモから消す"]')), '28e 在庫に無い物をメモできる');
+  await page.click('[aria-label^="テストラップを買った"]'); await page.waitForTimeout(300);
+  const wr = (await L.items(page)).find((i) => i.name === 'テストラップ');
+  ok(wr.qty === 1 && !wr.want, '28f 「買った」でメモから外れる');
+  await page.fill('#wn', 'テスト消すメモ'); await page.press('#wn', 'Enter'); await page.waitForTimeout(200);
+  await page.click('[aria-label="テスト消すメモをメモから消す"]'); await page.waitForTimeout(200);
+  ok(!(await L.items(page)).some((i) => i.name === 'テスト消すメモ'), '28g メモだけの品は、消すと在庫にも残らない');
   await page.click('#tabs [data-tab=ai]'); await page.waitForTimeout(200); ok((await page.textContent('#view')).length > 20, '29 おしらせタブ');
   await page.click('#tabs [data-tab=family]');
   const ft = await page.textContent('#view');
-  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v32/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v32)');
+  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v33/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v33)');
   // 期限: 使い切った品を「買った」→ 古い期限は残らない。購入日は今日(端末の日付)
   await page.evaluate((old) => { const a = JSON.parse(localStorage.getItem('hs-items')); a.push({ id: 'i-old', name: '古い納豆', qty: 0, minQty: 1, category: '食品', location: '冷蔵庫', expiry: old }); localStorage.setItem('hs-items', JSON.stringify(a)); localStorage.setItem('hs-autoexp', '0'); }, iso(new Date(+today - 5 * DAY)));
   await page.reload(); await page.waitForSelector('#tabs [data-tab=shop]'); await page.click('#tabs [data-tab=shop]');

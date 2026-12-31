@@ -6,7 +6,7 @@ import { scan, makeGuard, lookupName, canonCode } from './barcode.js';
 import { CATS, LOCS, LEGACY_CATEGORY, canonCategory, canonLocation, catInfo, locInfo, categoryOptions, subOptions, locationOptions as baseLocationOptions } from './taxonomy.js';
 import { createSync, parseLayout, locKey, roomKind, spotKind } from './floorplan.js';
 import { guessClass } from './category.js';
-import { plan, daysLeft, expiryDays, withLog, autoClassify, isLow, EXPIRY_DAYS, MIN_EVENTS, MIN_SPAN_DAYS } from './optimize.js';
+import { plan, daysLeft, expiryDays, withLog, autoClassify, isLow, isWanted, EXPIRY_DAYS, MIN_EVENTS, MIN_SPAN_DAYS } from './optimize.js';
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -46,6 +46,7 @@ const myName = () => (lsGet('hs-nick') || '').trim().slice(0, 20) || shortName(m
 function stampAdd(old, next, opts) {
   if (opts?.skip) return next;
   const d = Math.round((+next.qty || 0) - (old ? +old.qty || 0 : 0));
+  if (d > 0) delete (next = { ...next }).want; // 足したら「メモした品」から外れる
   if (d > 0) return { ...next, noBuy: false, lastAdd: { t: Date.now(), by: myName(), u: String(meUser()?.uid || ''), n: d, ...(opts?.via ? { via: opts.via } : {}) } };
   return old?.lastAdd && !next.lastAdd ? { ...next, lastAdd: old.lastAdd } : next;
 }
@@ -269,7 +270,7 @@ function render() {
   const ready = !!(state.user && state.household);
   document.body.classList.toggle('setup', !ready); // ログイン前・はじめにの画面ではナビを隠す
   // バッジ: おしらせ=期限が切れた/7日以内の品、買い物=買い足しライン以下の品(「今すぐ見るべきもの」だけ)
-  const nb = ready ? aiCards().filter((c) => c.type === 'exp' && !c.soft).length : 0, ns = ready ? items.filter(isLow).length : 0;
+  const nb = ready ? aiCards().filter((c) => c.type === 'exp' && !c.soft).length : 0, ns = ready ? items.filter((i) => isLow(i) || isWanted(i)).length : 0;
   for (const [t, label, n] of [['ai', 'おしらせ', nb], ['shop', '買い物', ns]]) { const b = $(`#tabs [data-tab=${t}]`); b.innerHTML = `${label}${n ? `<span class="bd" aria-hidden="true">${n}</span>` : ''}`; b.setAttribute('aria-label', `${label}${n ? ` ${n}件` : ''}`); }
   $('#addnav').hidden = !state.household;
   const v = $('#view');
@@ -312,7 +313,7 @@ function infoOf(i, now) {
 // 予測・前回の期限は「(予測)」「(目安)」「(おおよそ)」「(前回から)」を併記し、期限切れは実際の表示より控えめな文言にする(おおよそは、さらに控えめ)
 const pillOf = (x) => { const est = estSrc(x.i.expirySrc), tag = est ? tagOf(x.i.expirySrc, x.i.expiryLevel) : '', sfx = est ? `(${tag})` : '';
   if (x.soft && x.rank === 3) return ['soon mild', x.d < 0 ? '⏳' : '', x.d < 0 ? `期限の目安を過ぎたかもしれません${sfx}` : (x.d === 0 ? '今日まで' : `あと${x.d}日`) + sfx];
-  return x.rank === 0 ? (est ? ['expired est', '⛔', `期限の目安を過ぎています${sfx}`] : ['expired', '⛔', '期限切れ']) : x.rank === 1 ? ['zero', '✕', 'なくなった'] : x.rank === 2 ? ['low', '⚠', '残りわずか']
+  return x.rank === 0 ? (est ? ['expired est', '⛔', `期限の目安を過ぎています${sfx}`] : ['expired', '⛔', '期限切れ']) : isWanted(x.i) && x.i.qty <= 0 ? ['none', '🛒', '買う予定'] : x.rank === 1 ? ['zero', '✕', 'なくなった'] : x.rank === 2 ? ['low', '⚠', '残りわずか']
   : x.rank === 3 ? ['soon', '⏰', (x.d === 0 ? '今日まで' : `あと${x.d}日`) + sfx] : x.i.qty <= 0 ? ['none', '', '在庫なし'] : null; };
 // 期限を入れる対象か: 在庫があり、期限が空で、期限のある種類の品(日用品・洗剤・美容は対象にしない)。x は infoOf の値
 const NOEXP = new Set(['日用品', '洗剤・掃除', '美容・ケア']);
@@ -567,34 +568,60 @@ async function restock(old, next) {
 
 // 買い物: 「買った」を押した品はその場に残して(取り消し線)、押し間違いはすぐ戻せる。タブを離れると消える
 const shopDone = new Map(); // id -> {old, sec, idx}
+// 欄は作り直さない(家族の更新で描き直しても、入力中の文字が消えないように)
 function renderShop(v) {
-  const low = items.filter(isLow);
-  const secs = [low.filter((i) => i.minQty > 0).map((i) => ({ i })), low.filter((i) => !(i.minQty > 0)).map((i) => ({ i })),
-    getPlan().soonOut.filter((x) => !isLow(x.item) && !x.item.noBuy).map((x) => ({ i: x.item, days: x.days }))];
+  if (!$('#wlist')) {
+    v.innerHTML = `<h2 class="vh">買い物リスト</h2><form id="wf" class="wadd" autocomplete="off"><input id="wn" list="w-names" enterkeyhint="done" placeholder="買うものをメモ(例: ラップ)" aria-label="買うものをメモ"><button type="submit" class="b p">足す</button></form><datalist id="w-names"></datalist><div id="wlist"></div>`;
+    $('#wf').onsubmit = (e) => { e.preventDefault(); const name = $('#wn').value.trim(); if (!name) return $('#wn').focus(); $('#wn').value = ''; addWant(name); };
+  }
+  $('#w-names').innerHTML = items.map((i) => `<option value="${esc(i.name)}">`).join('');
+  const el = $('#wlist'), catOf = (i) => canonCategory(i.category, guessClass(i.name).category);
+  const order = (i) => { const n = CATS.indexOf(catOf(i)); return n < 0 ? CATS.length : n; };
+  const byCat = (rows) => rows.sort((a, b) => order(a.i) - order(b.i) || a.i.name.localeCompare(b.i.name, 'ja')); // 売り場を回りやすいように分類の順
+  const want = items.filter(isWanted), low = items.filter((i) => isLow(i) && !isWanted(i));
+  const secs = [byCat(want.map((i) => ({ i }))), byCat(low.filter((i) => i.minQty > 0).map((i) => ({ i }))), byCat(low.filter((i) => !(i.minQty > 0)).map((i) => ({ i }))),
+    getPlan().soonOut.filter((x) => !isLow(x.item) && !isWanted(x.item) && !x.item.noBuy).map((x) => ({ i: x.item, days: x.days }))];
   for (const [id, m] of shopDone) { const cur = items.find((x) => x.id === id); if (cur && !secs.flat().some((r) => r.i.id === id)) secs[m.sec].splice(Math.min(m.idx, secs[m.sec].length), 0, { i: cur }); }
   const row = ({ i, days }, sec, idx) => {
-    const dn = shopDone.get(i.id);
-    if (dn) return `<div class="card row done"><div class="grow"><div class="nm">${esc(i.name)}</div><div class="sub">買いました(いま ${i.qty}個)</div></div><button class="b" data-undo="${i.id}" aria-label="${esc(i.name)}の「買った」を取り消す">元に戻す</button></div>`;
-    const sub = sec === 0 ? `残り ${i.qty}個 ・ ${i.minQty}個以下で表示` : sec === 1 ? '<span class="warn">なくなりました</span>' : `残り ${i.qty}個 ・ <span class="warn">${i.qty > 0 ? etaText(days) : '切れています'}</span>`;
-    const skip = sec === 1 ? `<button class="link" data-nobuy="${i.id}" aria-label="${esc(i.name)}はもう買わない">もう買わない</button>` : '';
-    return `<div class="card row"><div class="grow"><div class="nm">${esc(i.name)}</div><div class="sub">${sub}</div>${skip}</div><button class="b p" data-id="${i.id}" data-sec="${sec}" data-idx="${idx}" aria-label="${esc(i.name)}を買った(+${i.buyQty || 1}個)">買った +${i.buyQty || 1}</button></div>`;
+    const dn = shopDone.get(i.id), nm = `<div class="nm"><span aria-hidden="true">${catOf(i) ? catInfo(catOf(i)).icon : UNCAT.icon}</span> ${esc(i.name)}</div>`;
+    if (dn) return `<div class="card row done"><div class="grow">${nm}<div class="sub">買いました(いま ${i.qty}個)</div></div><button class="b" data-more="${i.id}" aria-label="${esc(i.name)}をもう1つ足す">＋1</button><button class="b" data-undo="${i.id}" aria-label="${esc(i.name)}の「買った」を取り消す">元に戻す</button></div>`;
+    const sub = sec === 0 ? `いま ${i.qty}個${i.want?.by ? ` ・ ${esc(i.want.by)}さんのメモ` : ''}` : sec === 1 ? `残り ${i.qty}個 ・ ${i.minQty}個以下で表示` : sec === 2 ? '<span class="warn">なくなりました</span>' : `残り ${i.qty}個 ・ <span class="warn">${i.qty > 0 ? etaText(days) : '切れています'}</span>`;
+    const skip = sec === 0 ? `<button class="link" data-unwant="${i.id}" aria-label="${esc(i.name)}をメモから消す">メモから消す</button>` : sec === 2 ? `<button class="link" data-nobuy="${i.id}" aria-label="${esc(i.name)}はもう買わない">もう買わない</button>` : '';
+    return `<div class="card row"><div class="grow">${nm}<div class="sub">${sub}</div>${skip}</div><button class="b p" data-id="${i.id}" data-sec="${sec}" data-idx="${idx}" aria-label="${esc(i.name)}を買った(+${i.buyQty || 1}個)">買った +${i.buyQty || 1}</button></div>`;
   };
-  const [list, out, soon] = secs, total = list.length + out.length + soon.length;
-  const part = (title, note, rows, sec) => (rows.length ? `<h3 class="sec">${title}</h3><p class="sub">${note}</p>` + rows.map((r, n) => row(r, sec, n)).join('') : '');
-  v.innerHTML = '<h2 class="vh">買い物リスト</h2>' + (total ? '<p class="sub">買ったら右のボタンを押してください。</p>' : '<div class="empty">買い足すものはありません 🎉<br><span class="sub">使い切った品と、残りが少なくなった品がここに出ます</span></div>')
-    + part('残りわずか', '決めた数(買い足しライン)以下になった品です。', list, 0)
-    + part('なくなった品', 'もう要らない品は「もう買わない」で外せます(在庫には残ります)。', out, 1)
-    + part('もうすぐ切れそう', '使うペースからの予測です(使うほど正確になります)。', soon, 2);
-  v.querySelectorAll('[data-id]').forEach((b) => (b.onclick = () => {
-    const i = items.find((x) => x.id === b.dataset.id);
+  const [memo, list, out, soon] = secs, total = memo.length + list.length + out.length + soon.length;
+  const part = (title, note, rows, sec) => (rows.length ? `<h3 class="sec">${title}</h3>${note ? `<p class="sub">${note}</p>` : ''}` + rows.map((r, n) => row(r, sec, n)).join('') : '');
+  el.innerHTML = (total ? '' : '<div class="empty">買い足すものはありません 🎉<br><span class="sub">使い切った品と、残りが少なくなった品がここに出ます</span></div>')
+    + part('メモした品', '', memo, 0)
+    + part('残りわずか', '決めた数(買い足しライン)以下になった品です。', list, 1)
+    + part('なくなった品', 'もう要らない品は「もう買わない」で外せます(在庫には残ります)。', out, 2)
+    + part('もうすぐ切れそう', '使うペースからの予測です(使うほど正確になります)。', soon, 3);
+  const find = (id) => items.find((x) => x.id === id);
+  el.querySelectorAll('[data-id]').forEach((b) => (b.onclick = () => {
+    const i = find(b.dataset.id);
     shopDone.set(i.id, { old: i, sec: +b.dataset.sec, idx: +b.dataset.idx });
     restock(i, { ...i, qty: i.qty + (i.buyQty || 1), boughtAt: todayStr() }).catch(() => { shopDone.delete(i.id); render(); });
   }));
-  v.querySelectorAll('[data-nobuy]').forEach((b) => (b.onclick = () => {
-    const i = items.find((x) => x.id === b.dataset.nobuy);
+  el.querySelectorAll('[data-more]').forEach((b) => (b.onclick = () => { const i = find(b.dataset.more); saveQty(i, { ...i, qty: i.qty + 1 }, { via: 'buy' }).catch(() => {}); }));
+  el.querySelectorAll('[data-nobuy]').forEach((b) => (b.onclick = () => {
+    const i = find(b.dataset.nobuy);
     save({ ...i, noBuy: true }).catch(() => {}); toast(`「${i.name}」を買い物リストから外しました`, () => save(i));
   }));
-  v.querySelectorAll('[data-undo]').forEach((b) => (b.onclick = () => { const m = shopDone.get(b.dataset.undo); shopDone.delete(b.dataset.undo); save(m.old).catch(() => {}); render(); }));
+  el.querySelectorAll('[data-unwant]').forEach((b) => (b.onclick = () => {
+    const i = find(b.dataset.unwant), { want, memo: onlyMemo, ...rest } = i;
+    // メモのためだけに作った品(一度も在庫になっていない)は、品ごと消す
+    if (onlyMemo && i.qty <= 0 && !i.lastAdd) store.remove(i.id).catch(() => {}); else save(rest).catch(() => {});
+    toast(`「${i.name}」をメモから消しました`, () => save(i));
+  }));
+  el.querySelectorAll('[data-undo]').forEach((b) => (b.onclick = () => { const m = shopDone.get(b.dataset.undo); shopDone.delete(b.dataset.undo); save(m.old).catch(() => {}); render(); }));
+}
+function addWant(name) {
+  const ex = items.find((i) => norm(i.name) === norm(name)), want = { t: Date.now(), by: store.mode === 'cloud' ? myName() : '' };
+  shopDone.delete(ex?.id);
+  if (ex) { save({ ...ex, want, noBuy: false }).catch(() => {}); return toast(`「${ex.name}」をメモしました(いま ${ex.qty}個)`, () => save(ex)); }
+  const r = autoClassify({ name, category: '', location: '' }, items, { locs: locationOptions(items) });
+  const rec = { id: newId(), name, qty: 0, category: r.category, ...(r.sub ? { sub: r.sub } : {}), location: r.location, minQty: 0, buyQty: 1, expiry: '', source: 'manual', want, memo: true };
+  save(rec).catch(() => {}); toast(`「${name}」をメモしました`, () => store.remove(rec.id));
 }
 
 // ---------- おしらせ(かしこい提案。端末内の統計による推定で、外部には送信しない) ----------
@@ -1964,7 +1991,7 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v32'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v33'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;
