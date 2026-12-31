@@ -59,7 +59,7 @@ export async function fetchOrders(kind, months, onProgress) {
   for (let i = 0; i < ids.length; i++) {
     onProgress?.(i + 1, ids.length);
     const m = await api(`/messages/${ids[i]}?format=full`);
-    const date = new Date(+m.internalDate).toISOString().slice(0, 10);
+    const date = new Date(+m.internalDate).toLocaleDateString('sv-SE');
     items.push(...parseOrderMail(bodyText(m.payload), { date, key: ids[i], source: kind }));
   }
   return items;

@@ -89,7 +89,7 @@ const noteHtml = (n) => (n ? `<div class="dupn${n.strong ? ' strong' : ''}" role
 const DKEY = 'hs-dismiss', DISMISS_MS = 60 * 864e5;
 const dismissed = () => { try { const o = JSON.parse(localStorage.getItem(DKEY)) || {}, n = Date.now(); return Object.fromEntries(Object.entries(o).filter(([, t]) => n - t < DISMISS_MS)); } catch { return {}; } };
 const undismiss = async (ks) => { try { const o = dismissed(); ks.forEach((k) => delete o[k]); localStorage.setItem(DKEY, JSON.stringify(o)); } catch {} };
-const dismiss = (k) => { try { localStorage.setItem(DKEY, JSON.stringify({ ...dismissed(), [k]: Date.now() })); } catch {} };
+const dismiss = (k) => { try { localStorage.setItem(DKEY, JSON.stringify({ ...dismissed(), [k]: Date.now() - (k.endsWith(':x') ? DISMISS_MS - 864e5 : 0) })) /* 期限切れ(:x)は1日で出し直す */; } catch {} };
 // 分析結果は品目が変わるか1時間たつまで使い回す
 let planMemo = { sig: '', v: null };
 const getPlan = () => { const sig = lastSig + Math.floor(Date.now() / 36e5) + ':' + lv; return planMemo.sig === sig ? planMemo.v : (planMemo = { sig, v: plan(items, Date.now(), { locs: locationOptions(items) }) }).v; };
@@ -297,7 +297,7 @@ const CHEV = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"
 
 // 1品ぶんの導出値(状態・期限・大分類・置き場所)。描画1回につき1品1回だけ計算して、行・見出し・要約で使い回す
 function infoOf(i, now) {
-  const d = expiryDays(i, now), low = isLow(i), raw = String(i.category ?? '').trim();
+  const d = i.qty > 0 ? expiryDays(i, now) : null, low = isLow(i), raw = String(i.category ?? '').trim();
   const soft = isSoft(i), rank = d !== null && d < 0 && !soft ? 0 : low && i.qty <= 0 ? 1 : low ? 2 : d !== null && d <= EXPIRY_DAYS ? 3 : 9; // 状態の重さ(「おおよそ」の予測は、切れていても強い扱いにしない)
   const cat = canonCategory(raw, LEGACY_CATEGORY[raw] ? guessClass(i.name).category : ''), loc = canonLocation(i.location, i.name);
   return { i, d, low, rank, soft, near: d !== null && d <= EXPIRY_DAYS, cat, ci: catInfo(cat), loc, li: locInfoP(loc), sub: String(i.sub ?? '').trim() };
@@ -427,7 +427,9 @@ function rowAction(t) {
   else if (t.dataset.d) {
     const qty = Math.max(0, it.qty + +t.dataset.d); if (qty === it.qty) return true;
     hold.until = Date.now() + 6000;
-    saveQty(it, { ...it, qty }).catch(() => {});
+    const next = { ...it, qty };
+    if (it.qty <= 0 && expiryDays(it, Date.now()) < 0) putExpiry(next, {});
+    saveQty(it, next).catch(() => {});
     toast(`${it.name}: ${it.qty} → ${qty}${!isLow(it) && isLow({ ...it, qty }) ? '(買い物リストに入れました)' : ''}`, () => save(it));
   }
   return true;
@@ -544,6 +546,16 @@ function reloadLocalLayout() {
 addEventListener('storage', (e) => { if (e.key === 'hs-layout') reloadLocalLayout(); });
 try { if (localStorage.getItem('hs-test') === '1') window.__hsLayoutReload = reloadLocalLayout; } catch {}
 
+// 買い足した保存。使い切っていた品の期限は前の品のものなので消し、自動予測がオンなら入れ直す
+async function restock(old, next) {
+  if (old.qty <= 0 && old.expiry) {
+    putExpiry(next, {});
+    const r = autoExp() ? autoPred(await predictSafe({ name: next.name, category: next.category, sub: next.sub, location: next.location })) : null;
+    if (r) putExpiry(next, { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() });
+  }
+  return saveQty(old, next);
+}
+
 // 買い物: 「買った」を押した品はその場に残して(取り消し線)、押し間違いはすぐ戻せる。タブを離れると消える
 const shopDone = new Map(); // id -> {old, sec, idx}
 function renderShop(v) {
@@ -567,7 +579,7 @@ function renderShop(v) {
   v.querySelectorAll('[data-id]').forEach((b) => (b.onclick = () => {
     const i = items.find((x) => x.id === b.dataset.id);
     shopDone.set(i.id, { old: i, sec: +b.dataset.sec, idx: +b.dataset.idx });
-    saveQty(i, { ...i, qty: i.qty + (i.buyQty || 1), boughtAt: new Date().toISOString().slice(0, 10) }).catch(() => { shopDone.delete(i.id); render(); });
+    restock(i, { ...i, qty: i.qty + (i.buyQty || 1), boughtAt: todayStr() }).catch(() => { shopDone.delete(i.id); render(); });
   }));
   v.querySelectorAll('[data-nobuy]').forEach((b) => (b.onclick = () => {
     const i = items.find((x) => x.id === b.dataset.nobuy);
@@ -586,10 +598,10 @@ function aiCards() {
   for (const { item: i, days, expired } of p.expiring) {
     const est = estSrc(i.expirySrc), tag = est ? tagOf(i.expirySrc, i.expiryLevel) : '', soft = isSoft(i), lab = i.expirySrc === '前回' ? '前回の期間からの目安' : tag;
     const when = `${expired ? `${-days}日前` : days === 0 ? '今日' : `あと${days}日`}`;
-    ex.push({ type: 'exp', soft, key: `exp:${i.id}:${i.expiry}`, cls: soft ? '' : 'alert',
+    ex.push({ type: 'exp', soft, key: `exp:${i.id}:${i.expiry}${expired ? ':x' : ''}`, cls: soft ? '' : 'alert',
       title: soft ? `${nm(i)}は、期限の目安を${expired ? '過ぎたかもしれません' : '迎えるかもしれません'}(${tag})` : est ? `${nm(i)}の期限の目安${expired ? 'を過ぎています' : 'が近づいています'}(${lab})` : `${nm(i)}の期限${expired ? 'が切れています' : 'が近づいています'}`,
       body: `${soft ? 'おおよその期限' : est ? '予測の期限' : '期限'} ${dateJa(i.expiry)}(${when})・ 残り ${i.qty}個${est ? `<br><span class="sub">${esc(estNote(i.expirySrc, i.expiryLevel))}</span>` : ''}`,
-      ok: expired ? { label: '捨てた(数を0にする)', fn: () => saveQty(i, { ...noExp(i), qty: 0 }, { skip: true }) } : null, ok2: expired ? { label: 'まだ使える(期限を消す)', fn: () => save(noExp(i)) } : null, no: expired ? 'あとで' : '見ました' });
+      ok: expired ? { label: '捨てた(数を0にする)', fn: () => saveQty(i, { ...noExp(i), qty: 0 }, { skip: true }) } : null, ok2: expired ? { label: 'まだ使える(期限を消す)', fn: () => save(noExp(i)) } : null, no: expired ? '明日また知らせる' : '見ました' });
   }
   cs.push(...ex.filter((c) => !c.soft), ...ex.filter((c) => c.soft)); // 「おおよそ」の予測は、確かな期限のあとに並べる
   for (const { item: i, cur, sug, rate } of p.parSuggestions) cs.push({ type: 'par', key: `par:${i.id}:${sug.minQty}:${sug.buyQty}`, title: `${nm(i)}の買い方を見直しませんか`,
@@ -1933,7 +1945,7 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v28'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v29'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;
