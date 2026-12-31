@@ -1286,8 +1286,8 @@ async function barcodeAdd() {
   };
   const mount = () => {
     d.querySelector('h3')?.setAttribute('id', 'dlg-h');
-    d.querySelector('h3')?.insertAdjacentHTML('afterend', acb()); // 読み取り画面の上に追加先バー(読み取りの部品 barcode.js は変えずに差し込む)
-    d.querySelector('.acb')?.insertAdjacentHTML('afterend', AUTO_HTML);
+    d.querySelector('#bs')?.insertAdjacentHTML('afterend', acb()); // カメラを先頭に保つ(追加先と設定は下) // 読み取り画面の上に追加先バー(読み取りの部品 barcode.js は変えずに差し込む)
+    d.querySelector('#bs')?.insertAdjacentHTML('afterend', AUTO_HTML);
     d.querySelector('#bv')?.insertAdjacentHTML('afterend', RES_HTML);
     const set = (k, v) => { lsSet(k, v); paintAuto(); };
     d.querySelector('#sa-sw').onclick = () => { set('hs-scanauto', scanAuto() ? '0' : '1'); say(scanAuto() ? '確認なしで追加: オン' : '確認なしで追加: オフ'); };
@@ -1991,7 +1991,7 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v34'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v35'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;
