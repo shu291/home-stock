@@ -90,7 +90,7 @@ export function makeGuard(gapMs = 1500, holdMs = 3000) {
 export function scan(d, opts = {}) {
   const { onCode, guard } = opts, keep = typeof onCode === 'function';
   return new Promise((resolve) => {
-    d.innerHTML = `<h3 id="dlg-h" tabindex="-1">バーコードを読み取る</h3><video id="bv" playsinline muted autoplay style="width:100%;border-radius:12px;background:#000;min-height:160px"></video>
+    d.innerHTML = `<h3 id="dlg-h" tabindex="-1">バーコードを読み取る</h3><video id="bv" playsinline muted autoplay style="width:100%;border-radius:12px;background:#000;min-height:160px;max-height:40vh;object-fit:contain"></video>
     <div class="sub" id="bs" role="status">カメラを起動中…</div>
     <label for="bn">読めないときは番号を入力</label><div class="row"><input id="bn" inputmode="numeric" placeholder="13桁の番号"><button class="b" id="bg" style="white-space:nowrap;min-width:72px">決定</button></div>
     <div class="row" style="margin-top:12px"><label class="b filebtn grow" style="margin:0">写真で読み取る<input type="file" id="bp" accept="image/*" capture="environment" class="vh"></label><button class="b grow" id="bx">やめる</button></div>`;
