@@ -280,7 +280,7 @@ function renderSetup(v) {
   <label for="hn">家の名前</label><input id="hn" value="うちの家" enterkeyhint="done"><button class="b p" id="mk" style="margin-top:8px;width:100%">新しく作る</button></div>`;
   const jn = `<div class="card"><h3>家族に誘われた</h3><p class="sub">${JOIN ? '誘いのリンクのコードが入っています。' : '家族から届いた10文字のコードを入れます。'}</p>
   <label for="jc">家族コード</label><input id="jc" placeholder="10文字のコード" autocapitalize="characters" autocomplete="off" enterkeyhint="go" value="${esc(JOIN)}"><button class="b ${JOIN ? 'p' : ''}" id="jn" style="margin-top:8px;width:100%">参加する</button></div>`;
-  v.innerHTML = `<h2>はじめまして</h2>${JOIN ? jn + mk : mk + jn}`;
+  v.innerHTML = `<h2>はじめまして</h2>${JOIN ? `${jn}<details class="other"><summary>誘われていない(自分で新しく家を作る)</summary>${mk.replace('class="b p" id="mk"', 'class="b" id="mk"')}</details>` : mk + jn}`;
   $('#mk').onclick = () => store.createHousehold($('#hn').value.trim() || 'うちの家').then(clearJoin).catch((e) => toast(e.message));
   $('#jn').onclick = () => store.joinHousehold($('#jc').value).then(clearJoin).catch(() => toast('参加できませんでした。コードを確認してください'));
   $('#hn').onkeydown = (e) => { if (e.key === 'Enter') $('#mk').click(); };
@@ -677,6 +677,8 @@ function renderFamily(v) {
   const link = `${location.origin}${location.pathname}?join=${h.id}`;
   v.innerHTML = `<h2 class="vh">家族と設定</h2><div class="card"><h3>${esc(h.name)}</h3>${cloud ? `<p class="sub">家族に下のリンクを送ってください。開いてログインすると、参加の画面にコードが自動で入ります。</p><div class="code" id="code">${esc(h.id)}</div>
     <div class="row" style="flex-wrap:wrap"><button class="b p" id="sh" style="flex:1 1 45%;white-space:normal">家族にリンクを送る</button><button class="b" id="cl" style="flex:1 1 45%;white-space:normal">リンクをコピー</button><button class="b" id="cp" style="flex:1 1 45%;white-space:normal">コードだけコピー</button></div>` : `<p class="sub">いまは、この携帯だけで使っています(家族とは共有されません)。家族で共有するには js/config.js に Firebase の設定が必要です(README参照)。</p>`}</div>
+  ${cloud ? `<details class="card" id="jo"${JOIN && JOIN !== h.id ? ' open' : ''}><summary>別の家族に参加する</summary><p class="sub">家族から誘われたのに、別の家を作ってしまったときに使います。参加すると表示がその家の在庫に切り替わります。いまの家の在庫は移りません。</p>
+  <label for="jc2">家族コード</label><input id="jc2" placeholder="10文字のコード" autocapitalize="characters" autocomplete="off" enterkeyhint="go" value="${esc(JOIN && JOIN !== h.id ? JOIN : '')}"><button class="b p wide" id="jn2" style="margin-top:8px">参加する</button></details>` : ''}
   <div class="card" id="dpw"><h3>重複の注意</h3><p class="sub">同じ品を、家族がそれぞれ登録して数がずれるのを防ぎます。登録済みの品に数量を足すとき、「3日前に◯◯さんが追加しています」と知らせます。この設定はこの端末だけのものです。</p>
   <label class="swl"><input type="checkbox" id="dw-on" ${dupOn() ? 'checked' : ''}><span>最近の追加を知らせる</span></label>
   <fieldset class="rds" id="dw-days"><legend>知らせる期間</legend>${DUP_DAYS.map((n) => `<label class="rdo"><input type="radio" name="dwd" value="${n}" ${dupDays() === n ? 'checked' : ''}><span class="rdt"><b>${n}日以内</b></span></label>`).join('')}</fieldset>
@@ -692,6 +694,12 @@ function renderFamily(v) {
   ${cloud ? '<div class="danger"><button class="b" id="out">ログアウト</button></div>' : ''}`;
   const copy = (t, m) => (navigator.clipboard?.writeText(t) ?? Promise.reject()).then(() => toast(m), () => toast('コピーできませんでした。コードを長押しして選んでください'));
   $('#out')?.addEventListener('click', () => store.signOut());
+  $('#jn2')?.addEventListener('click', () => {
+    const code = $('#jc2').value.trim().toUpperCase();
+    if (!code || code === h.id) return toast(code ? 'いま使っている家のコードです' : '家族コードを入れてください');
+    if (!confirm(`「${h.name}」から、コード ${code} の家に切り替えます。\nいまの家に戻るときのコード: ${h.id}(控えておいてください)`)) return;
+    store.joinHousehold(code).then(() => { clearJoin(); toast('参加しました'); }).catch(() => toast('参加できませんでした。コードを確認してください'));
+  });
   $('#cp')?.addEventListener('click', () => copy(h.id, 'コードをコピーしました'));
   $('#cl')?.addEventListener('click', () => copy(link, 'リンクをコピーしました'));
   $('#sh')?.addEventListener('click', () => (navigator.share ? navigator.share({ title: 'うちの在庫', text: `「うちの在庫」に参加してください。開いてログインすると家族コード(${h.id})が入ります。`, url: link }).catch(() => {}) : copy(link, 'リンクをコピーしました。LINEなどに貼ってください')));
@@ -1934,6 +1942,8 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
 (async () => {
   store = await createStore();
   await store.init((s) => {
+    // すでに家がある人が別の家の誘いリンクで開いたら、参加の欄がある家族タブを出す
+    if (!state.household && s.household && JOIN && JOIN !== s.household.id) tab = 'family';
     state = s; unsub?.(); unsub = null;
     const hid = s.household?.id ?? null; if (hid !== layoutHid) startLayout(hid);
     if (s.household) unsub = store.subscribe((a, m) => {
@@ -1945,7 +1955,7 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v29'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v30'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;
