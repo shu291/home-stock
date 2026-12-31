@@ -70,7 +70,7 @@ async function main(base) {
   await page.click('#bok'); await page.waitForSelector('#bn'); await page.click('#bx'); await shut(page);
   ok((await L.items(page)).find((i) => i.name === 'テスト歯みがき粉').qty === 2, '25 登録済みの番号は数量が足される');
   // 貼り付けの取り込み
-  await page.click('#tabs [data-tab=import]'); await page.fill('#tx', 'スーパー テスト\n2024年10月26日(土)\n牛乳 1L  198\nシャンプー 398\n合計 596'); await page.click('#tb');
+  await page.click('#tabs [data-tab=import]'); await page.click('#pst > summary'); await page.fill('#tx', 'スーパー テスト\n2024年10月26日(土)\n牛乳 1L  198\nシャンプー 398\n合計 596'); await page.click('#tb');
   await page.waitForSelector('#ok'); ok(/2件を登録/.test(await page.textContent('#ok')), '26 貼り付け → 確認(2件)');
   await page.click('#ok'); await shut(page);
   const its = await L.items(page);
@@ -97,7 +97,7 @@ async function main(base) {
   await page.click('#tabs [data-tab=ai]'); await page.waitForTimeout(200); ok((await page.textContent('#view')).length > 20, '29 おしらせタブ');
   await page.click('#tabs [data-tab=family]');
   const ft = await page.textContent('#view');
-  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v33/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v33)');
+  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v34/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v34)');
   // 期限: 使い切った品を「買った」→ 古い期限は残らない。購入日は今日(端末の日付)
   await page.evaluate((old) => { const a = JSON.parse(localStorage.getItem('hs-items')); a.push({ id: 'i-old', name: '古い納豆', qty: 0, minQty: 1, category: '食品', location: '冷蔵庫', expiry: old }); localStorage.setItem('hs-items', JSON.stringify(a)); localStorage.setItem('hs-autoexp', '0'); }, iso(new Date(+today - 5 * DAY)));
   await page.reload(); await page.waitForSelector('#tabs [data-tab=shop]'); await page.click('#tabs [data-tab=shop]');

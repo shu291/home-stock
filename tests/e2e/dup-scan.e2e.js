@@ -147,7 +147,7 @@ async function main(base) {
     const { page, errs } = await mk({ seed });
     await page.goto(base); await page.waitForSelector('.it'); await asUser(page, U.a);
     await page.click('#tabs [data-tab=import]');
-    await page.fill('#tx', 'スーパー まるやま\n2024年10月26日(土)\n牛乳 1L  198\n食パン 6枚切り 128\n豆腐 68\nたまご 258\n合計 652');
+    await page.click('#pst > summary'); await page.fill('#tx', 'スーパー まるやま\n2024年10月26日(土)\n牛乳 1L  198\n食パン 6枚切り 128\n豆腐 68\nたまご 258\n合計 652');
     await page.click('#tb'); await page.waitForSelector('#dupb:not([hidden])');
     const bt = await page.textContent('#dupb');
     ok(/2件は最近追加された品です。重複していないか確認してください/.test(bt), `上に件数の案内: ${bt.trim()}`);
