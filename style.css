@@ -373,3 +373,5 @@ dialog.fps{position:fixed;left:0;right:0;bottom:0;top:auto;z-index:20;width:100%
 .nbuy{display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer}.nbuy input{width:24px;height:24px;flex:none;margin:0}
 /* 折りたたみの見出し(参加など) */
 .other>summary,details.card>summary{cursor:pointer;min-height:44px;align-content:center}details.card>summary{font-weight:700}
+/* 買い物: 自分でメモする欄 */
+.wadd{display:flex;gap:8px;margin:0 0 8px}.wadd input{flex:1;min-width:0}.wadd .b{flex:none}
