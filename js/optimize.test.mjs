@@ -1,6 +1,6 @@
 // node js/optimize.test.mjs  (依存なし)
 import assert from 'node:assert/strict';
-import { usageRate, daysLeft, suggestPar, plan, withLog, cleanLog, mergeItems, nameSim, expiryDays, autoClassify, learnState, LOG_MAX } from './optimize.js';
+import { usageRate, daysLeft, suggestPar, plan, withLog, cleanLog, mergeItems, nameSim, expiryDays, autoClassify, learnState, LOG_MAX, isLow } from './optimize.js';
 
 let pass = 0, fail = 0;
 const t = (name, fn) => { try { fn(); pass++; } catch (e) { fail++; console.log(`NG  ${name}\n    ${e.message.split('\n').join('\n    ')}`); } };
@@ -342,6 +342,12 @@ t('autoClassify: 結果に undefined を含めない・空の項目は空文字'
 });
 t('plan.autoFill: 小分類も候補に入る', () => {
   const r = plan([raw('牛乳')], NOW, { locs: NEWLOCS }).autoFill; assert.deepEqual(r.map((x) => [x.category, x.sub, x.location]), [['飲料', '乳飲料', '冷蔵庫']]);
+});
+
+t('isLow: ラインがある品はライン以下、無い品は0個で足りない(もう買わないは除く)', () => {
+  assert.equal(isLow({ qty: 1, minQty: 1 }), true); assert.equal(isLow({ qty: 2, minQty: 1 }), false);
+  assert.equal(isLow({ qty: 0, minQty: 0 }), true); assert.equal(isLow({ qty: 0 }), true); assert.equal(isLow({ qty: 1, minQty: 0 }), false);
+  assert.equal(isLow({ qty: 0, minQty: 0, noBuy: true }), false); assert.equal(isLow({ qty: 0, minQty: 1, noBuy: true }), true);
 });
 
 console.log(`${pass} passed, ${fail} failed (total ${pass + fail})`);

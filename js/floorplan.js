@@ -10,6 +10,7 @@
 // 削除は dead[id] = u の墓標(要素は rooms/spots から消える)。同時に別の端末で編集されても、削除が新しければ消え、編集が新しければ残る。
 // 墓標は compact() で TOMB_DAYS 日より古いものを捨てる。
 import { canonLocation, COLOR_TOKENS } from './taxonomy.js';
+import { isLow } from './optimize.js';
 import { expiryDays, EXPIRY_DAYS } from './optimize.js';
 
 export const GRID_W = 24;      // 平面図の横(マス)
@@ -376,7 +377,6 @@ export function createSync(send, now = () => Date.now()) {
 // ---- 在庫との結びつき ----
 // 収納場所の name(または部屋の name)と品目の location が locKey で一致する品がその場所の在庫。
 // 部屋名と一致する品は、その部屋の「場所が細かく決まっていない品」(loose)。収納場所と部屋の名前は一意なので、一致はひとつに決まる。
-const isLow = (i) => i.minQty > 0 && i.qty <= i.minQty;
 const isEstLow = (i) => (i.expirySrc === '予測' || i.expirySrc === '前回') && i.expiryLevel === 'low';
 const blank = () => ({ count: 0, have: 0, low: 0, exp: 0, expEst: 0, items: [] });
 function add(sum, i, f) {

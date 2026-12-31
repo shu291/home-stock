@@ -77,10 +77,19 @@ async function main(base) {
   ok(its.some((i) => i.name === '牛乳 1L') && its.find((i) => i.name === 'シャンプー').qty === 3, '27 登録(新規・既存に足す)');
   // 買い物・おしらせ・家族
   await page.click('#tabs [data-tab=shop]'); ok((await page.textContent('#view')).includes('買い物リスト'), '28 買い物タブ');
+  // ラインの無い品を使い切る → 買い物に出る → 「もう買わない」で外れる → 元に戻す
+  await page.click('#tabs [data-tab=stock]');
+  for (let n = 0; n < 20 && +(await qtyBtn(page, mid)) > 0; n++) await page.click(`.it[data-id="${mid}"] [data-d="-1"]`);
+  ok(/買い物リストに入れました/.test(await page.textContent('#toast')), '28a 0個になったら知らせる');
+  await page.click('#tabs [data-tab=shop]');
+  const skip = '[aria-label="ミルクティーはもう買わない"]';
+  ok(!!(await page.$(skip)) && /なくなった品/.test(await page.textContent('#view')), '28b ラインの無い品も0個で買い物に出る');
+  await page.click(skip); await page.waitForTimeout(200); ok(!(await page.$(skip)), '28c 「もう買わない」で外れる');
+  await page.click('#toast button'); await page.waitForTimeout(200); ok(!!(await page.$(skip)), '28d 元に戻す');
   await page.click('#tabs [data-tab=ai]'); await page.waitForTimeout(200); ok((await page.textContent('#view')).length > 20, '29 おしらせタブ');
   await page.click('#tabs [data-tab=family]');
   const ft = await page.textContent('#view');
-  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v27/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v27)');
+  ok(/データの書き出し/.test(ft) && /重複の注意/.test(ft) && /v28/.test(ft), '30 家族タブ(書き出し・重複の注意・版 v28)');
   ok(!errs.length, `31 ページエラー0 ${errs}`);
   ok(!bad.length, `32 404なし ${bad}`);
   await br.close();
