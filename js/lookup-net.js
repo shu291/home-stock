@@ -44,6 +44,8 @@ export function createCache({ storage, key = 'hs-bc-cache-v1', max = 300, hitTtl
   };
 }
 
+// 収録が少ない補助の出典。失敗しても「通信の不調」にせず、見つからないことも普通に覚える
+const MINOR = ['opf', 'opff', 'wd'];
 const FACTS = { off: 'world.openfoodfacts.org', obf: 'world.openbeautyfacts.org', opf: 'world.openproductsfacts.org', opff: 'world.openpetfoodfacts.org' };
 
 // 戻り値の形: { st: 'ok', name } 見つかった / 見つからなかった(name は '')、{ st: 'skip' } 使えない設定、{ st: 'err' } 通信の失敗
@@ -61,6 +63,12 @@ export function createLookup(opt = {}) {
   const json = async (url, ms = 6000) => doFetch(url, { signal: timeout(ms) });
 
   const S = {
+    async wd(code) { // Wikidata(GTIN は13桁か、先頭に0を足した14桁で登録されている)
+      const q = `SELECT ?l WHERE{VALUES ?g{"${code}" "0${code}"}?i wdt:P3962 ?g;rdfs:label ?l FILTER(lang(?l)="ja"||lang(?l)="en")}ORDER BY DESC(lang(?l)="ja")LIMIT 1`;
+      const r = await json(`https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(q)}`, 2000);
+      if (!r.ok) return { st: 'err' };
+      return { st: 'ok', name: Array.from(String((await r.json())?.results?.bindings?.[0]?.l?.value || '').trim()).slice(0, 60).join('') };
+    },
     async yahoo(code) {
       const r = await yqueue(() => json(`${relay}?jan=${code}`, 6000));
       if (!r.ok) return { st: 'err' };
@@ -139,7 +147,7 @@ export function createLookup(opt = {}) {
       for (let i = 0; i < plan.length; i++) {
         const r = await runs[i];
         if (r.st === 'ok' && r.name) { const from = plan[i] + (r.approx ? '~' : ''); cache.put(code, r.name, from); return { ...base, name: r.name, from }; }
-        if (r.st === 'err') err = true; else if (r.st === 'skip') skip = true;
+        if (r.st === 'err') err = err || !MINOR.includes(plan[i]); else if (r.st === 'skip') skip = true;
       }
       if (err) return { ...base, reason: online() ? 'error' : 'offline' };
       if (!skip) cache.put(code, '', '');

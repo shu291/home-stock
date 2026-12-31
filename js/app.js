@@ -2011,7 +2011,7 @@ renderBars(); // 固定していた追加先があれば、ナビの＋の読み
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v38'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v39'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;

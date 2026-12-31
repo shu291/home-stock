@@ -80,14 +80,14 @@ export function classify(code) {
 // 外部に問い合わせても意味がない種類(誤ヒット防止と無駄な通信を避ける)
 export const noLookup = (kind) => ['instore', 'coupon', 'bookprice', 'issn', 'ismn'].includes(kind);
 
-// 問い合わせ先の順番(kind ごと)。openbd / gbooks / rakuten / off(Open Food Facts) / opf(Products) / obf(Beauty) / opff(Pet Food)
+// 問い合わせ先の順番(kind ごと)。openbd / gbooks / rakuten / off(Open Food Facts) / opf(Products) / obf(Beauty) / opff(Pet Food) / wd(Wikidata)
 export function sourcePlan(kind) {
   switch (kind) {
     case 'isbn': return ['openbd', 'gbooks', 'rakuten'];
     case 'magazine': return ['rakuten'];
-    case 'jp': return ['rakuten', 'off', 'obf']; // 日本の商品は Open Products / Pet Food Facts に事実上載っていない(実測0件)ので呼ばない
-    case 'ean8': return ['off', 'rakuten'];
-    case 'foreign': return ['off', 'obf', 'opf', 'opff', 'rakuten'];
+    case 'jp': return ['rakuten', 'off', 'obf', 'opf', 'opff', 'wd']; // 後ろの3つは日本の商品が少ない(数十〜数百件)。同時に調べ、失敗は無視する
+    case 'ean8': return ['off', 'rakuten', 'wd'];
+    case 'foreign': return ['off', 'obf', 'opf', 'opff', 'rakuten', 'wd'];
     default: return [];
   }
 }

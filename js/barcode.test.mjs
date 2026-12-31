@@ -77,8 +77,8 @@ eq(classify('20123457'), 'instore', 'EAN-8 の店内用(2)');
 ok(['instore', 'coupon', 'bookprice', 'issn', 'ismn'].every(noLookup) && !['jp', 'isbn', 'magazine', 'foreign', 'ean8'].some(noLookup), 'noLookup');
 eq(sourcePlan('isbn'), ['openbd', 'gbooks', 'rakuten'], 'ISBN の問い合わせ順');
 eq(sourcePlan('instore'), [], '店内用は問い合わせなし');
-eq(sourcePlan('jp'), ['rakuten', 'off', 'obf'], '日本の商品の問い合わせ順');
-eq(sourcePlan('foreign'), ['off', 'obf', 'opf', 'opff', 'rakuten'], '海外の商品の問い合わせ順');
+eq(sourcePlan('jp'), ['rakuten', 'off', 'obf', 'opf', 'opff', 'wd'], '日本の商品の問い合わせ順');
+eq(sourcePlan('foreign'), ['off', 'obf', 'opf', 'opff', 'rakuten', 'wd'], '海外の商品の問い合わせ順');
 ok(sourcePlan('jp')[0] === 'rakuten' && sourcePlan('foreign')[0] === 'off', '日本は楽天から・海外は Open Food Facts から');
 ok(reasonText('instore').includes('お店ごと') && reasonText('offline').includes('通信できません') && reasonText('notfound').includes('登録がありません') && reasonText('bookprice').includes('978'), '理由の文言');
 
@@ -342,6 +342,14 @@ ok(nameCandidates(Array.from({ length: 30 }, (_, i) => L(`商品${'ABCDEFGHIJ'[i
   eq((await off.lk.lookup(JP)).reason, 'notfound', 'URL がなければ今までどおり'); ok(off.calls.every((c) => !/relay/.test(c)) && off.lk.cache.get(JP)?.miss, '呼ばない・「登録なし」は覚える');
   const bad = harness([[/relay\.example/, () => ({ status: 502, body: {} })], rk0, none404], { yahooRelayUrl: 'https://relay.example/y' });
   eq((await bad.lk.lookup(JP)).reason, 'error', '中継の失敗は error(登録なしと覚えない)');
+}
+
+{ // Wikidata: ほかで見つからないとき使う。補助の出典の失敗は無視する
+  const rk0 = [/rakuten/, () => ({ status: 200, body: rkBody([]) })], food = [/open(food|beauty)facts/, () => ({ status: 404, body: {} })];
+  const h = harness([[/wikidata/, () => ({ status: 200, body: { results: { bindings: [{ l: { value: 'テスト製品' } }] } } })], rk0, food, [/open(products|petfood)facts/, () => ({ status: 404, body: {} })]]);
+  const r = await h.lk.lookup(JP); eq([r.name, r.from], ['テスト製品', 'wd'], 'Wikidata で見つかる');
+  const bad = harness([[/wikidata|open(products|petfood)facts/, () => ({ status: 500, body: {} })], rk0, food]);
+  eq((await bad.lk.lookup(JP)).reason, 'notfound', '補助の出典が落ちていても「登録なし」'); ok(bad.lk.cache.get(JP)?.miss, '覚える');
 }
 
 console.log(`${pass} passed, ${fail} failed (total ${pass + fail})`);
