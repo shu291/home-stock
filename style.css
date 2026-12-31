@@ -366,3 +366,6 @@ dialog.fps{position:fixed;left:0;right:0;bottom:0;top:auto;z-index:20;width:100%
 .sar{display:none}.sar.on{display:block;margin:8px 0 0}.sar.on #sa-res{min-height:2.6em}
 #sa-res:not(:empty){padding:8px 10px;border-radius:10px;background:var(--c-green-bg);color:var(--c-green-fg);font-weight:700;overflow-wrap:anywhere}
 .sat2{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px;font-weight:700}.sat2 .b{white-space:normal;line-height:1.3;padding:6px 10px}
+/* 買い物: なくなった品を外すボタン / 編集の「買い物リストに出さない」 */
+.link{background:none;border:0;padding:0;min-height:44px;color:var(--mut);text-decoration:underline;font-size:.875rem;cursor:pointer}
+.nbuy{display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer}.nbuy input{width:24px;height:24px;flex:none;margin:0}

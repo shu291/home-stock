@@ -215,6 +215,9 @@ export function autoClassify(item, items = [], opts = {}) {
   return res;
 }
 
+// 足りないか。買い足しラインがある品はその数以下。ラインが無い品は使い切ったら(「もう買わない」= noBuy を除く)
+export const isLow = (i) => (+i.minQty > 0 ? +i.qty <= +i.minQty : (+i.qty || 0) <= 0 && !i.noBuy);
+
 // ---- まとめ分析 ----
 // opts.locs: 自動分類で使う置き場所の一覧
 export function plan(items, now = Date.now(), opts = {}) {
