@@ -3,11 +3,14 @@ import { norm, parseReceipt, parseReceiptMeta, checkTotal } from './parse.js';
 import { ocr, warmupOcr } from './ocr.js';
 import { gmailAvailable, fetchOrders } from './gmail.js';
 import { scan, makeGuard, lookupName, canonCode } from './barcode.js';
+import { isCounted, stateOf, setLevel, useOne, skipBuying, stopBuying, undoChange, trashAdd } from './state.js';
+import { createPending } from './pending.js';
+import { findSame, fold, search } from './search.js';
 import { CATS, LOCS, LEGACY_CATEGORY, canonCategory, canonLocation, catInfo, locInfo, categoryOptions, subOptions, locationOptions as baseLocationOptions } from './taxonomy.js';
 import * as config from './config.js';
 import { createSync, parseLayout, locKey, roomKind, spotKind } from './floorplan.js';
 import { guessClass } from './category.js';
-import { plan, daysLeft, expiryDays, withLog, autoClassify, isLow, isWanted, isNoBuy, EXPIRY_DAYS, MIN_EVENTS, MIN_SPAN_DAYS } from './optimize.js';
+import { plan, expiryDays, earlyUse, isGuess, mergeItems, withLog, autoClassify, isLow, isWanted, isNoBuy, EXPIRY_DAYS } from './optimize.js';
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -15,7 +18,8 @@ const SRC = { amazon: 'Amazon', rakuten: '楽天', receipt: 'レシート', past
 
 let store, state = { user: null, household: null }, items = [], unsub = null, lastSig = '', syncMsg = '';
 let sync = createSync(async () => {}), layoutUnsub = null, layoutHid = null, layoutReady = false, layoutErr = false, pendI = false, pendL = false, lastLKey = '', lv = 0; // 間取り(sync.layout が画面用の補正済みの間取り)
-let tab = 'stock', q = '', filterKey = ''; // 在庫一覧の検索語と、要約チップの絞り込み('' / 'low' / 'exp')
+let tab = 'stock', q = ''; // いまの画面と、家にあるものの検索語
+let curHid = null; // いま表示している家
 let loaded = false; // いまの家の品目が一度届いたか
 let draft = []; // 取り込み確認中の候補
 let receipts = []; // 確認中のレシートごとの {store, date, total, tax, adjust}。draft の rid が添字
@@ -25,15 +29,22 @@ let toastT;
 const hideToast = () => { const t = $('#toast'); t.classList.remove('on'); try { t.hidePopover?.(); } catch {} };
 const toast = (m, undo) => {
   const t = $('#toast'); clearTimeout(toastT); t.textContent = '';
-  if (undo) { const b = document.createElement('button'); b.textContent = '元に戻す'; b.onclick = async () => { hideToast(); try { await undo(); toast('元に戻しました'); } catch {} }; t.append(b); }
+  if (undo) { const b = document.createElement('button'); b.textContent = '元に戻す'; b.onclick = () => { hideToast(); toast('元に戻しました'); Promise.resolve(undo()).catch(() => {}); }; /* 圏外では保存の完了が返らないので待たない */ t.append(b); }
   const sp = document.createElement('span'); sp.className = 'm'; sp.textContent = m; t.append(sp);
   t.classList.add('on'); try { if (t.matches(':popover-open')) t.hidePopover(); t.showPopover?.(); } catch {} // 出し直して最前面へ(先に出ていたトーストが、あとから開いたダイアログの下に隠れないように)
   toastT = setTimeout(hideToast, undo ? 8000 : 2600);
 };
 // 保存に失敗したら理由を出す(これが無いと「追加したのに増えない」原因が見えない)
-const save = (rec) => store.save(rec).catch((e) => { toast(`保存できませんでした: ${e.code || e.message}`); throw e; });
+// 保存・削除はすぐ items に映す(届くのを待つあいだに続けて操作しても、古い品で上書きしない)。届いた一覧との合わせ方は pending.js
+let pend = createPending();
+function refresh() { const a = pend.list(), sig = JSON.stringify(a); if (sig === lastSig) return false; lastSig = sig; items = a; render(); return true; }
+function send(id, rec, run, ng) {
+  const p = pend, k = p.push(id, rec), r = run(); refresh();
+  return r.catch((e) => { p.drop(k); if (p === pend) refresh(); toast(`${ng}: ${e.code || e.message}`); throw e; });
+}
+const save = (r) => { const rec = r.id ? r : { ...r, id: newId() }; return send(rec.id, rec, () => store.save(rec), '保存できませんでした'); };
 // 数量が変わる保存はすべてここを通す(使用履歴 log を追記)。old=null は新規。opts.skip: 処分など消費ではない変更
-const saveQty = (old, next, opts) => save(withLog(old, stampAdd(old, next, opts), Date.now(), opts));
+const recQty = (old, next, opts) => withLog(old, stampAdd(old, next, opts), Date.now(), opts);
 
 // ---------- 重複登録の注意(最後に数量が増えた記録 lastAdd) ----------
 // lastAdd: { t: 時刻ms, by: 追加した人の表示名, u: その人の uid(自分かどうかの判定用), n: 増えた数 }。品目に足すだけの任意フィールド(古い版・ルールの変更は不要)。
@@ -51,7 +62,7 @@ function stampAdd(old, next, opts) {
   if (d > 0) delete (next = { ...next }).want; // 足したら「メモした品」から外れる
   if (d > 0) {
     const t = Date.now(), rec = { ...next, lastAdd: { t, by: myName(), u: String(meUser()?.uid || ''), n: d, ...(opts?.via ? { via: opts.via } : {}) } };
-    if (opts?.keepNoBuy && rec.noBuy) rec.noBuy = { t }; else delete rec.noBuy;
+    if (opts?.keepNoBuy && rec.noBuy) rec.noBuy = { ...rec.noBuy, t }; else delete rec.noBuy;
     return rec;
   }
   return old?.lastAdd && !next.lastAdd ? { ...next, lastAdd: old.lastAdd } : next;
@@ -95,7 +106,7 @@ function addNote(it, now = Date.now()) {
 }
 // 確認なしスキャンで確認に回す「重複の疑い」: 他の人が期間内に追加した記録(lastAdd)がある品。自分の追加・古い品の代用(weak)は対象にしない
 const dupSuspect = (it) => { const n = addNote(it); return !!n && (n.bought || (!n.mine && !n.weak)); };
-// 品目の編集ダイアログに出す、見るだけの「最後に追加」(期間・オン/オフの設定に関係なく、クラウドで lastAdd があるとき)
+// 品のシートに出す、見るだけの「最後に追加」(期間・オン/オフの設定に関係なく、クラウドで lastAdd があるとき)
 const lastLine = (it) => { const la = it?.lastAdd; if (!la || !(+la.t > 0) || !dupActive()) return ''; return `最後に追加: ${agoJa(+la.t)} ${la.u === meUser()?.uid ? '自分' : `${la.by || '家族'}さん`}${+la.n ? `(+${+la.n})` : ''}`; };
 const noteHtml = (n) => (n ? `<div class="dupn${n.strong ? ' strong' : ''}" role="note"><span class="dupi" aria-hidden="true">${n.strong ? '⚠' : 'ℹ'}</span><span>${esc(n.text)}</span></div>` : '');
 // 「今はしない」の記録(端末内のみ。60日たつと再評価される)
@@ -111,18 +122,6 @@ const etaText = (d) => (d < 1 ? 'あと1日未満' : d <= 180 ? `あと約${Math
 // ---------- 画面 ----------
 const JOIN = (new URLSearchParams(location.search).get('join') || '').trim().toUpperCase(); // 家族の誘いリンク ?join=コード
 const clearJoin = () => { try { history.replaceState(null, '', location.pathname + location.hash); } catch {} };
-const SORTS = [['std', '並び: 足りない順'], ['expiry', '並び: 期限が近い順'], ['eta', '並び: なくなりそうな順'], ['name', '並び: 名前順'], ['recent', '並び: 最近変えた順']];
-const VIEWS = [['loc', '置き場所別'], ['cat', '分類別'], ['flat', 'すべて'], ['plan', '間取り']];
-// 端末ごとの見かた(hs-view=表示のしかた / hs-sort=並び / hs-fold=たたんだ見出し)。保存できなくても動く
-let sortKey = 'std', viewMode = 'loc', foldS = { cat: new Set(), loc: new Set() };
-try {
-  const s = localStorage.getItem('hs-sort'), v = localStorage.getItem('hs-view');
-  if (SORTS.some(([k]) => k === s)) sortKey = s;
-  if (VIEWS.some(([k]) => k === v)) viewMode = v;
-  if (s === 'loc') { viewMode = 'loc'; localStorage.setItem('hs-view', 'loc'); localStorage.setItem('hs-sort', 'std'); } // 旧「置き場所別の並び」は表示のしかたへ移した
-  const o = JSON.parse(localStorage.getItem('hs-fold'));
-  for (const k of ['cat', 'loc']) if (Array.isArray(o?.[k])) foldS[k] = new Set(o[k].filter((x) => typeof x === 'string'));
-} catch {}
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
 
 // ---------- 間取りの名前を、置き場所の選択肢に足す ----------
@@ -150,13 +149,13 @@ function locHtml(arr, v, sel) {
   return none + groups + (rest.length ? `<optgroup label="ほかの場所">${rest.map((x) => opt(x)).join('')}</optgroup>` : '');
 }
 
-// ---------- 追加先(連続して追加するあいだ保つ、置き場所と分類) ----------
-// 選んだ項目だけが新しい品の初期値になる(選ばなかった項目は自動分類)。優先: 品目ごとに手で選んだ値 > 追加先 > 自動分類
-// 「固定」をオンにしたときだけ、ダイアログを閉じても次の追加へ引き継ぐ(端末ごと: hs-addctx)。オフなら閉じると「おまかせ」に戻る
+// ---------- 入れる場所の指定(続けて追加するあいだ保つ、置き場所と分類。addCtx) ----------
+// 選んだ項目だけが新しい品の初期値になる(選ばなかった項目は自動分類)。優先: 品目ごとに手で選んだ値 > 指定 > 自動分類
+// 「固定」をオンにしたときだけ、ダイアログを閉じても次の追加へ引き継ぐ(端末ごと: hs-addctx)。オフなら閉じると「自動」に戻る
 const ACKEY = 'hs-addctx';
 const trim = (v) => (typeof v === 'string' ? v.trim() : '');
 const ctxNorm = (o) => { const category = trim(o?.category), location = trim(o?.location); return { location, category, sub: category ? trim(o?.sub) : '', sticky: !!(o?.sticky && (location || category)) }; };
-let addCtx = ctxNorm({}), ctxHook = null; // ctxHook: いま開いている追加画面が、追加先の変更を受け取る関数
+let addCtx = ctxNorm({}), ctxHook = null; // ctxHook: いま開いている追加画面が、指定の変更を受け取る関数
 try { const o = JSON.parse(localStorage.getItem(ACKEY)); if (o?.sticky === true) addCtx = ctxNorm(o); } catch {}
 const ctxEmpty = () => !addCtx.location && !addCtx.category;
 function setCtx(patch) {
@@ -164,30 +163,33 @@ function setCtx(patch) {
   try { addCtx.sticky ? localStorage.setItem(ACKEY, JSON.stringify(addCtx)) : localStorage.removeItem(ACKEY); } catch {}
   renderBars(); ctxHook?.();
 }
-// 追加の画面を閉じたとき: 固定でなければ「おまかせ」に戻す
+// 追加の画面を閉じたとき: 固定でなければ「自動」に戻す
 function endCtx() { ctxHook = null; if (!addCtx.sticky && !ctxEmpty()) setCtx({ location: '', category: '', sub: '' }); else renderBars(); }
-// 追加先バー(各画面の上に置く)。押すと選択シート。場所・分類のボタンがそのまま「変更」ボタン
+// 場所・分類を選ぶボタン(ほかの入れ方・取り込みの確認に置く)。押すと選択シート
 const acbInner = () => {
   const { location: l, category: c, sub: s, sticky } = addCtx, empty = ctxEmpty();
-  const lt = l ? `${locInfo(l).icon} ${esc(l)}` : empty ? '📍 場所を選ぶ' : '📍 場所: おまかせ', ct = c ? `${catInfo(c).icon} ${esc(c)}${s ? ` / ${esc(s)}` : ''}` : empty ? '🏷️ 分類を選ぶ' : '🏷️ 分類: おまかせ';
-  const stk = empty ? '' : `<button type="button" class="ab${sticky ? ' lock' : ''}" data-ac="sticky" aria-label="${sticky ? '追加先の固定をはずす(いまは固定中)' : '追加先を固定する(閉じても次の追加へ引き継ぎます)'}">${sticky ? '🔒 固定をはずす' : '🔓 固定する'}</button>`;
-  return `<div class="ach"><span class="acl">追加先${empty ? ': <b>おまかせ</b>(自動で分類)' : ''}</span>${stk}</div><div class="acr">`
-    + `<button type="button" class="ab${l ? ' set' : ''}" data-ac="loc" aria-haspopup="dialog" aria-label="置き場所を選ぶ(いま: ${l ? esc(l) : 'おまかせ'})">${lt} <span aria-hidden="true">▾</span></button>`
-    + `<button type="button" class="ab${c ? ' set' : ''}" data-ac="cat" aria-haspopup="dialog" aria-label="分類を選ぶ(いま: ${c ? esc(c + (s ? ` / ${s}` : '')) : 'おまかせ'})">${ct} <span aria-hidden="true">▾</span></button></div>`;
+  const lt = l ? esc(l) : empty ? '場所を選ぶ' : '場所: 自動', ct = c ? `${esc(c)}${s ? ` / ${esc(s)}` : ''}` : empty ? '分類を選ぶ' : '分類: 自動';
+  const stk = empty ? '' : `<button type="button" class="ab${sticky ? ' lock' : ''}" data-ac="sticky" aria-label="${sticky ? '次からは自動にもどす(いまは次からも同じ場所)' : '次からも同じ場所に入れる'}">${sticky ? '✓ 次からも同じ' : '次からも同じ'}</button>`;
+  return `<div class="ach"><span class="acl">入れる場所${empty ? ': <b>自動</b>' : ''}</span>${stk}</div><div class="acr">`
+    + `<button type="button" class="ab${l ? ' set' : ''}" data-ac="loc" aria-haspopup="dialog" aria-label="置き場所を選ぶ(いま: ${l ? esc(l) : '自動'})">${lt} <span aria-hidden="true">▾</span></button>`
+    + `<button type="button" class="ab${c ? ' set' : ''}" data-ac="cat" aria-haspopup="dialog" aria-label="分類を選ぶ(いま: ${c ? esc(c + (s ? ` / ${s}` : '')) : '自動'})">${ct} <span aria-hidden="true">▾</span></button></div>`;
 };
-const acb = () => `<div class="acb${ctxEmpty() ? '' : ' on'}" role="group" aria-label="追加先">${acbInner()}</div>`;
+const acb = () => `<div class="acb${ctxEmpty() ? '' : ' on'}" role="group" aria-label="入れる場所">${acbInner()}</div>`;
 function renderBars() {
   const h = acbInner();
   document.querySelectorAll('.acb').forEach((e) => { if (e.innerHTML !== h) e.innerHTML = h; e.classList.toggle('on', !ctxEmpty()); });
-  const n = $('#addnav'); if (n) n.setAttribute('aria-label', addCtx.sticky ? `品目を追加(追加先 ${[addCtx.location, addCtx.category].filter(Boolean).join('・')} に固定中)` : '品目を追加');
+  const c = $('#ctxl'); if (c) c.outerHTML = ctxLine();
 }
+// 追加の画面に出す1行(指定しているときだけ)
+const ctxLine = () => `<p class="ctxl" id="ctxl"${ctxEmpty() ? ' hidden' : ''}><span>入れる場所: <b>${esc([addCtx.location, addCtx.category, addCtx.sub].filter(Boolean).join('・'))}</b></span><button type="button" class="link" data-ctx0>自動にもどす</button></p>`;
+document.addEventListener('click', (e) => { if (e.target.closest?.('[data-ctx0]')) setCtx({ location: '', category: '', sub: '' }); });
 const inDlg = (sel) => (dlg.open ? dlg : document).querySelector(sel);
 document.addEventListener('click', (e) => {
   const b = e.target.closest?.('.acb [data-ac]'); if (!b) return;
   const k = b.dataset.ac;
   if (k === 'sticky') { setCtx({ sticky: !addCtx.sticky }); inDlg('.acb [data-ac="sticky"]')?.focus({ preventScroll: true }); } else ctxSheet(k);
 });
-// 追加先を選ぶシート(置き場所 / 大分類→小分類)。大きなボタンで1タップ。選ぶと閉じる
+// 場所・分類を選ぶシート(置き場所 / 大分類→小分類)。大きなボタンで1タップ。選ぶと閉じる
 let sheetFrom = '';
 function ctxSheet(kind) {
   let s = $('#acs');
@@ -198,7 +200,7 @@ function ctxSheet(kind) {
   }
   sheetFrom = kind; let stage = '', pick = '';
   const chip = (v, label, on, a = 'data-v') => `<button type="button" class="chip" ${a}="${esc(v)}" aria-pressed="${on}">${label}</button>`;
-  const note = '<p class="sub">「固定」にすると、閉じても次の追加へ引き継ぎます。</p><button type="button" class="b" data-x style="width:100%">閉じる</button>';
+  const note = '<p class="sub">「次からも同じ」を押しておくと、閉じても覚えています。</p><button type="button" class="b" data-x style="width:100%">閉じる</button>';
   const draw = () => {
     if (kind === 'loc') {
       const cur = addCtx.location, ls = locationOptions(items); if (cur && !ls.includes(cur)) ls.push(cur);
@@ -206,17 +208,17 @@ function ctxSheet(kind) {
       const grouped = gs.map((g) => { const ns = g.names.filter((n) => ls.includes(n) && !used.has(n)); ns.forEach((n) => used.add(n)); return ns.length ? `<h4 class="fpgh">${esc(g.room)}</h4><div class="chips" role="group" aria-label="${esc(g.room)}の置き場所">${ns.map((n) => lc(n, g.room)).join('')}</div>` : ''; }).join('');
       const rest = ls.filter((l) => !used.has(l));
       s.innerHTML = `<h3 id="acs-h" tabindex="-1">置き場所を選ぶ</h3><p class="sub">選んだ場所に、これから追加する品が入ります。${gs.length ? '間取りの場所は、部屋ごとに並んでいます。' : ''}</p>
-        <div class="chips" role="group" aria-label="置き場所">${chip('', '✨ おまかせ', !cur)}${gs.length ? '' : rest.map((l) => lc(l)).join('')}</div>${grouped}${gs.length && rest.length ? `<h4 class="fpgh">ほかの場所</h4><div class="chips" role="group" aria-label="ほかの置き場所">${rest.map((l) => lc(l)).join('')}</div>` : ''}
+        <div class="chips" role="group" aria-label="置き場所">${chip('', '自動', !cur)}${gs.length ? '' : rest.map((l) => lc(l)).join('')}</div>${grouped}${gs.length && rest.length ? `<h4 class="fpgh">ほかの場所</h4><div class="chips" role="group" aria-label="ほかの置き場所">${rest.map((l) => lc(l)).join('')}</div>` : ''}
         <label for="acs-t">ほかの場所(自由に入力)</label><div class="row"><input id="acs-t" enterkeyhint="done" placeholder="例: 物置" autocomplete="off"><button type="button" class="b" id="acs-ok">決定</button></div>${note}`;
     } else if (stage === 'sub') {
       const cur = addCtx.category === pick ? addCtx.sub : '', ss = subOptions(pick, items), ci = catInfo(pick);
-      s.innerHTML = `<h3 id="acs-h" tabindex="-1">${ci.icon} ${esc(pick)}の小分類</h3><p class="sub">小分類まで決めると、品がその分類に入ります。</p>
-        <div class="chips" role="group" aria-label="小分類">${chip('', '小分類は決めない', !cur, 'data-s')}${ss.map((x) => chip(x, esc(x), x === cur, 'data-s')).join('')}</div>
-        <button type="button" class="b" data-back style="width:100%;margin:8px 0">← 大分類にもどる</button>${note}`;
+      s.innerHTML = `<h3 id="acs-h" tabindex="-1">${ci.icon} ${esc(pick)}の細かい分類</h3><p class="sub">決めると、品がその分類に入ります。</p>
+        <div class="chips" role="group" aria-label="小分類">${chip('', '決めない', !cur, 'data-s')}${ss.map((x) => chip(x, esc(x), x === cur, 'data-s')).join('')}</div>
+        <button type="button" class="b" data-back style="width:100%;margin:8px 0">‹ もどる</button>${note}`;
     } else {
       const cur = addCtx.category, cs = categoryOptions(items); if (cur && !cs.includes(cur)) cs.push(cur);
-      s.innerHTML = `<h3 id="acs-h" tabindex="-1">分類を選ぶ</h3><p class="sub">大分類を選ぶと、小分類も選べます。</p>
-        <div class="chips" role="group" aria-label="大分類">${chip('', '✨ おまかせ', !cur)}${cs.map((c) => chip(c, `${catInfo(c).icon} ${esc(c)}`, c === cur)).join('')}</div>${note}`;
+      s.innerHTML = `<h3 id="acs-h" tabindex="-1">分類を選ぶ</h3><p class="sub">選ぶと、さらに細かい分類も選べます。</p>
+        <div class="chips" role="group" aria-label="大分類">${chip('', '自動', !cur)}${cs.map((c) => chip(c, `${catInfo(c).icon} ${esc(c)}`, c === cur)).join('')}</div>${note}`;
     }
     const f = s.querySelector('#acs-h'); if (f) f.focus({ preventScroll: true });
   };
@@ -235,8 +237,8 @@ function ctxSheet(kind) {
   s.onkeydown = (e) => { if (e.key === 'Enter' && e.target.id === 'acs-t') { e.preventDefault(); $('#acs-ok').click(); } };
   draw(); s.showModal();
 }
-// カテゴリ・小分類・置き場所の3つの欄(editDialog と barcodeForm で共通)。値の優先: 手で選んだ値 > 追加先 > 自動分類
-// init: 保存済みの値(あれば手で選んだ扱い)。useCtx: 追加先を使うか(新規だけ)。src: 'hand'|'ctx'|'auto'|''(各欄の値の出どころ)
+// カテゴリ・小分類・置き場所の3つの欄(barcodeForm)。値の優先: 手で選んだ値 > 指定 > 自動分類
+// init: 保存済みの値(あれば手で選んだ扱い)。useCtx: 指定を使うか(新規だけ)。src: 'hand'|'ctx'|'auto'|''(各欄の値の出どころ)
 function classForm({ fC, fS, fL, getName, id, init = {}, useCtx, onChange }) {
   const pin = { c: !!init.category, l: !!init.location }; pin.s = pin.c || !!init.sub;
   const src = { c: pin.c ? (init.auto ? 'auto' : 'hand') : '', s: '', l: pin.l ? (init.auto ? 'auto' : 'hand') : '' }, touched = { c: false, s: false, l: false };
@@ -259,39 +261,46 @@ function classForm({ fC, fS, fL, getName, id, init = {}, useCtx, onChange }) {
   const values = () => ({ category: fC.value, sub: fS.value, location: fL.value, auto: !!((src.c === 'auto' && fC.value) || (src.l === 'auto' && fL.value)), touched, src: { ...src } });
   const hint = () => {
     const by = (s) => [[fC.value, 'c'], [fS.value, 's'], [fL.value, 'l']].filter(([v, k]) => v && src[k] === s).map(([v]) => v);
-    return [by('ctx').length && `追加先の指定: ${by('ctx').join(' / ')}`, by('auto').length && `自動の候補: ${by('auto').join(' / ')}(変更できます)`].filter(Boolean).join(' ・ ');
+    return [by('ctx').length && `指定: ${by('ctx').join(' / ')}`, by('auto').length && `自動: ${by('auto').join(' / ')}`].filter(Boolean).join(' ・ ');
   };
   return { recompute, values, hint };
 }
-// 検索用: ひらがな/カタカナ・全角半角・大文字小文字・空白と「・」の違いを無視する(長音や小書き文字は変えない)
-const fold = (s) => String(s ?? '').normalize('NFKC').toLowerCase().replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 96)).replace(/[\s・]+/g, '');
 // 2026-10-26 → 10月26日(年が違うときだけ年つき)
 const dateJa = (s) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s || ''); return m ? `${+m[1] === new Date().getFullYear() ? '' : `${m[1]}年`}${+m[2]}月${+m[3]}日` : esc(s || ''); };
-const whoText = () => (!state.user ? '' : store.mode === 'local' ? 'この携帯だけで使用中' : `${state.household?.name ?? ''} / ${state.user.name}${syncMsg}`);
+const whoText = () => (!state.user ? '' : store.mode === 'local' ? 'この端末だけで使用中' : `${state.household?.name ?? ''} / ${state.user.name}`);
+// 上の帯: ふだんは出さない。同期できないとき・なかなか送れないときだけ出す
+function paintWho() { const t = state.household ? syncMsg : ''; if ($('#who').textContent !== t) $('#who').textContent = t; document.body.classList.toggle('alert', !!t); }
+
+// 画面: stock=家にあるもの / shop=買い物 / family=設定 / そこから開く ai=整理・trash=最近消した品・plan=間取り / import=ほかの入れ方
+const go = (t) => { if (tab !== t) { rowDone.clear(); shopEdit = false; scrollTo(0, 0); if (tab === 'import') endCtx(); } tab = t; render(); };
+document.addEventListener('click', (e) => { const b = e.target.closest?.('[data-go]'); if (b && state.household) go(b.dataset.go); });
+const SETB = '<button type="button" class="b" data-go="family">設定</button>';
+const subHead = (title, back) => `<div class="vhd"><button type="button" class="b" data-go="${back}">‹ もどる</button><h2>${title}</h2></div>`;
+// 中身が同じなら作り直さない(フォーカス・横スクロール・開閉を保つ)
+const setHtml = (el, h) => { if (el._h !== h) { el._h = h; el.innerHTML = h; } };
 
 function render() {
-  document.body.dataset.screen = tab; // 在庫タブだけ、ヘッダーを固定しない(一覧の見出しを画面の上端に張り付かせるため)
+  paintWho(); sheet?.paint();
   document.querySelectorAll('#tabs [data-tab]').forEach((b) => { const on = b.dataset.tab === tab; b.classList.toggle('on', on); if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
-  $('#who').textContent = whoText();
   const ready = !!(state.user && state.household);
-  document.body.classList.toggle('setup', !ready); // ログイン前・はじめにの画面ではナビを隠す
-  // バッジ: おしらせ=期限が切れた/7日以内の品、買い物=買い足しライン以下の品(「今すぐ見るべきもの」だけ)
-  const nb = ready ? aiCards().filter((c) => c.type === 'exp' && !c.soft).length : 0, ns = ready ? items.filter((i) => isLow(i) || isWanted(i)).length : 0;
-  for (const [t, label, n] of [['ai', 'おしらせ', nb], ['shop', '買い物', ns]]) { const b = $(`#tabs [data-tab=${t}]`); b.innerHTML = `${label}${n ? `<span class="bd" aria-hidden="true">${n}</span>` : ''}`; b.setAttribute('aria-label', `${label}${n ? ` ${n}件` : ''}`); }
-  $('#addnav').hidden = !state.household;
+  document.body.classList.toggle('setup', !ready); // ログイン前・はじめにの画面ではメニューを隠す
+  const ns = ready ? buyList().length : 0;
+  $('#shopn').textContent = ns || ''; $('#tabs [data-tab=shop]').setAttribute('aria-label', `買い物${ns ? ` ${ns}品` : ''}`);
   const v = $('#view');
-  // 在庫タブは検索欄を作り直さない(入力中・日本語変換中に消えるため)。一覧だけ更新する
-  if (tab !== 'stock' || !state.household) destroyPlan();
-  if (state.household && tab === 'stock' && (items.length || viewMode === 'plan') && $('#lst') && $('#q')) return renderList();
+  if (tab !== 'plan' || !ready) destroyPlan();
   if (!state.user) return (v.innerHTML = `<div class="empty"><p>家族みんなで使う在庫管理</p>${JOIN ? '<p class="sub">家族に誘われています。ログインすると、参加の画面に進みます。</p>' : ''}<button class="b p" id="login">Googleでログイン</button></div>`, $('#login').onclick = () => store.signIn());
   if (!state.household) return renderSetup(v);
-  if (!loaded) { destroyPlan(); return (v.innerHTML = '<div class="empty" role="status">読み込み中…</div>'); }
-  // 7) 家族の更新で同じ画面を描き直しても、入力中の文章と折りたたみの開閉は残す
-  const same = v.dataset.tab === tab, typed = same ? ['#tx', '#jc2'].map((s) => [s, $(s)?.value]) : [], opened = same ? [...v.querySelectorAll('details')].map((d) => d.open) : [];
-  ({ stock: renderStock, shop: renderShop, ai: renderAi, import: renderImport, family: renderFamily })[tab](v);
+  if (!loaded) return (v.innerHTML = '<div class="empty" role="status">読み込み中…</div>');
+  // 入力欄のある画面は作り直さない(入力中・日本語変換中に消えるため)。一覧だけ更新する
+  if (tab === 'stock' && items.length && $('#lst')) return renderList();
+  if (tab === 'plan' && $('#fp')) return showPlan();
+  // 家族の更新で同じ画面を描き直しても、入力中の文章と折りたたみの開閉は残す
+  const same = v.dataset.tab === tab, typed = same ? ['#tx', '#jc2', '#dw-nick'].map((s) => [s, $(s)?.value]) : [], opened = same ? [...v.querySelectorAll('details')].map((d) => d.open) : [], fid = same && v.contains(document.activeElement) ? document.activeElement.id : '';
+  ({ stock: renderStock, shop: renderShop, ai: renderAi, import: renderImport, family: renderFamily, plan: renderPlan, trash: renderTrash })[tab](v);
   v.dataset.tab = tab;
-  v.querySelectorAll('details').forEach((d, n) => { if (n < opened.length) d.open = opened[n]; });
+  if (tab !== 'shop') v.querySelectorAll('details').forEach((d, n) => { if (n < opened.length) d.open = opened[n]; });
   for (const [s, val] of typed) if (val && $(s)) $(s).value = val;
+  if (fid && document.activeElement?.id !== fid) document.getElementById(fid)?.focus({ preventScroll: true });
 }
 
 function renderSetup(v) {
@@ -306,234 +315,138 @@ function renderSetup(v) {
   $('#jc').onkeydown = (e) => { if (e.key === 'Enter') $('#jn').click(); };
 }
 
-// ---------- 在庫の一覧 ----------
-// −/＋ を押した直後は並び順を保つ(押した品が「残りわずか」で先頭へ飛び、次のタップが別の品に当たるのを防ぐ)。subOrder: 固定中の小分類の順
-let hold = { until: 0, ids: [], subOrder: new Map() };
-let toolsOpen = false; // 並び替えの行は、ふだんは畳んで一覧を広く見せる
-let tmpClosed = new Set(); // 絞り込み中に開閉した見出し(保存しない。絞り込みが変わると戻る)
-const FILTERS = [['', 'all', 'ぜんぶ'], ['low', 'low', '足りない'], ['exp', 'exp', '期限が近い']];
-const UNCAT = { name: '未分類', icon: '🏷️', color: 'gray' }, NOLOC = { name: '置き場所なし', icon: '📍' };
-const CHEV = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+// ---------- 家にあるもの ----------
+let locF = '', earlyAll = false, outOpen = false; // 場所の絞り込み(覚えない。起動時はいつも「すべて」) / 早めに使うものを全部見る / 「いま無いもの」を開いている
+// この画面で「使った/なくなった」を押した品: id → [{before, after}]。画面を離れるまで、その場に残して「元に戻す」を出す
+const rowDone = new Map();
+const zeroedAt = new Map(); // 0個にした時刻(押し間違いを戻したときに、期限まで消さないため)
+let tapT = 0; // 続けて2回触ったとき、同じ場所に出た「元に戻す」を押してしまわないように
+const lateTap = () => Date.now() - tapT > 500;
+const sayLive = (m) => { $('#live').textContent = m; };
 
-// 1品ぶんの導出値(状態・期限・大分類・置き場所)。描画1回につき1品1回だけ計算して、行・見出し・要約で使い回す
-function infoOf(i, now) {
-  const d = i.qty > 0 ? expiryDays(i, now) : null, low = isLow(i), raw = String(i.category ?? '').trim();
-  const soft = isSoft(i), rank = d !== null && d < 0 && !soft ? 0 : low && i.qty <= 0 ? 1 : low ? 2 : d !== null && d <= EXPIRY_DAYS ? 3 : 9; // 状態の重さ(「おおよそ」の予測は、切れていても強い扱いにしない)
-  const cat = canonCategory(raw, LEGACY_CATEGORY[raw] ? guessClass(i.name).category : ''), loc = canonLocation(i.location, i.name);
-  return { i, d, low, rank, soft, near: d !== null && d <= EXPIRY_DAYS, cat, ci: catInfo(cat), loc, li: locInfoP(loc), sub: String(i.sub ?? '').trim() };
+// 1回の操作だけを、いまの品の上で取り消す(その間の家族の変更は残す)。before=null は足した品 / after=null は消した品
+function undoOp({ before, after }) {
+  if (!after) { restoreItem(before); return Promise.resolve(); }
+  const cur = items.find((x) => x.id === after.id); if (!cur) return Promise.resolve();
+  const r = undoChange(cur, before, after);
+  return r ? save(r) : dropItem(cur);
 }
-// 予測・前回の期限は「(予測)」「(目安)」「(おおよそ)」「(前回から)」を併記し、期限切れは実際の表示より控えめな文言にする(おおよそは、さらに控えめ)
-const pillOf = (x) => { const est = estSrc(x.i.expirySrc), tag = est ? tagOf(x.i.expirySrc, x.i.expiryLevel) : '', sfx = est ? `(${tag})` : '';
-  if (x.soft && x.rank === 3) return ['soon mild', x.d < 0 ? '⏳' : '', x.d < 0 ? `期限の目安を過ぎたかもしれません${sfx}` : (x.d === 0 ? '今日まで' : `あと${x.d}日`) + sfx];
-  return x.rank === 0 ? (est ? ['expired est', '⛔', `期限の目安を過ぎています${sfx}`] : ['expired', '⛔', '期限切れ']) : isWanted(x.i) && x.i.qty <= 0 ? ['none', '🛒', '買う予定'] : x.rank === 1 ? ['zero', '✕', 'なくなった'] : x.rank === 2 ? ['low', '⚠', '残りわずか']
-  : x.rank === 3 ? ['soon', '⏰', (x.d === 0 ? '今日まで' : `あと${x.d}日`) + sfx] : x.i.qty <= 0 ? ['none', '', '在庫なし'] : null; };
+const undoAll = (ops) => Promise.all([...ops].reverse().map(undoOp));
+// いまの品に変更を1つ保存して、取り消し用の記録 [{before, after}] を返す(品が無ければ空)
+function change(id, fn) {
+  const before = items.find((x) => x.id === id); if (!before) return [];
+  const after = fn({ ...before }); save(after).catch(() => {}); return [{ before, after }];
+}
+// 1品ぶんの導出値(期限・分類・置き場所)。d は期限までの日数、gd は予測・前回からの期限までの日数(外れることがあるので分けて持つ)
+function infoOf(i, now = Date.now()) {
+  const raw = String(i.category ?? '').trim(), cat = canonCategory(raw, LEGACY_CATEGORY[raw] ? guessClass(i.name).category : ''), loc = canonLocation(i.location, i.name);
+  const d = i.qty > 0 ? expiryDays(i, now) : null, g = isGuess(i);
+  return { i, d: g ? null : d, gd: g ? d : null, cat, ci: catInfo(cat), loc, li: locInfoP(loc), sub: String(i.sub ?? '').trim() };
+}
 // 期限を入れる対象か: 在庫があり、期限が空で、期限のある種類の品(日用品・洗剤・美容は対象にしない)。x は infoOf の値
 const NOEXP = new Set(['日用品', '洗剤・掃除', '美容・ケア']);
 const needsExp = (x) => x.i.qty > 0 && !x.i.expiry && !NOEXP.has(x.cat);
-const SORT_CMP = (now) => {
-  const nameCmp = (a, b) => a.i.name.localeCompare(b.i.name, 'ja');
-  return {
-    std: (a, b) => a.rank - b.rank || nameCmp(a, b), name: nameCmp,
-    expiry: (a, b) => (a.d ?? 1e9) - (b.d ?? 1e9) || nameCmp(a, b),
-    eta: (a, b) => (a.i.qty <= 0 ? -1 : daysLeft(a.i, now) ?? 1e9) - (b.i.qty <= 0 ? -1 : daysLeft(b.i, now) ?? 1e9) || nameCmp(a, b),
-    recent: (a, b) => (b.i.updatedAt || 0) - (a.i.updatedAt || 0),
-  };
-};
+const byName = (a, b) => a.i.name.localeCompare(b.i.name, 'ja');
+const onList = (i) => isLow(i) || isWanted(i);
+const dueText = (d) => (d < 0 ? `期限を${-d}日すぎています` : d === 0 ? '期限は今日まで' : `期限まであと${d}日`);
 
-function rowHtml(x, ctx) {
-  const { i, ci, li } = x, p = pillOf(x), where = li.name ? `${li.icon} ${esc(li.name)}` : '<i>置き場所なし</i>';
-  const sec = ctx === 'cat' ? where : ctx === 'loc' ? `${ci.icon} ${esc(x.sub || ci.name || '未分類')}` : `${ci.icon} ${esc(x.sub || ci.name || '未分類')} ・ ${where}`;
-  const state = p ? `(${p[2]})` : '';
-  return `<div class="it${x.low ? ' low' : ''}" data-id="${esc(i.id)}" style="--st:var(--c-${ci.color}-fg)"><button class="info" data-edit aria-label="${esc(i.name)}を編集"><span class="nm">${esc(i.name)}</span><span class="meta">${p ? `<span class="pill ${p[0]}">${p[1] ? `<span aria-hidden="true">${p[1]}</span> ` : ''}${p[2]}</span>` : ''}<span>${sec}</span></span></button>`
-    + `<div class="ctl"><button class="pm" data-d="-1" aria-label="${esc(i.name)}を1つ減らす">−</button><button class="qty" data-q aria-label="${esc(i.name)} 残り${i.qty}${state}。タップして数を入力">${i.qty}</button><button class="pm" data-d="1" aria-label="${esc(i.name)}を1つ増やす">＋</button></div></div>`;
-}
-
-// 大分類でまとめる: TAXONOMY の順 → 家族が付けた分類(多い順) → 未分類。小分類の小見出しは足りない/期限が近い品のある所を上へ
-function groupByCat(list, held) {
-  const by = new Map(), order = [...CATS];
-  for (const x of list) { if (!by.has(x.cat)) by.set(x.cat, []); by.get(x.cat).push(x); }
-  const extra = [...by.keys()].filter((k) => k && !CATS.includes(k)).sort((a, b) => by.get(b).length - by.get(a).length || a.localeCompare(b, 'ja'));
-  const out = [];
-  for (const k of [...order, ...extra, '']) {
-    const a = by.get(k); if (!a) continue;
-    const ci = k ? catInfo(k) : UNCAT, g = { key: k || UNCAT.name, name: ci.name || UNCAT.name, icon: ci.icon, color: ci.color, items: a, none: !k, hint: k ? '' : '分類をつけると探しやすくなります。品名をタップして編集できます。' };
-    if (ci.subs?.length) {
-      const names = [...ci.subs, ...new Set(a.map((x) => x.sub).filter((s) => s && !ci.subs.includes(s)))];
-      let subs = names.map((n) => [n, a.filter((x) => (x.sub || 'その他') === n)]).filter(([, arr]) => arr.length);
-      if (held && hold.subOrder.has(g.key)) { const ix = new Map(hold.subOrder.get(g.key).map((n, j) => [n, j])); subs.sort((p, q) => (ix.get(p[0]) ?? 1e9) - (ix.get(q[0]) ?? 1e9)); }
-      else if (sortKey === 'std' || sortKey === 'expiry') {
-        const key = (arr) => Math.min(...arr.map((x) => (sortKey === 'std' ? x.rank : x.d ?? 1e9)));
-        subs = subs.map((s, n) => [s, n]).sort((p, q) => key(p[0][1]) - key(q[0][1]) || p[1] - q[1]).map(([s]) => s);
-      }
-      hold.subOrder.set(g.key, subs.map(([n]) => n));
-      g.subs = subs;
-    }
-    out.push(g);
-  }
+// 品の状態の文字 [[色, 文]]
+function statusOf(x) {
+  const { i, d } = x, st = stateOf(i), done = rowDone.has(i.id), out = [], listed = onList(i);
+  if (st === 'none') out.push(['red', done ? listed ? 'なくなり、買い物に追加' : 'なくなりました' : 'いまはありません']);
+  const due = d !== null && d <= EXPIRY_DAYS;
+  if (due) out.push([d < 0 ? 'red' : 'amb', dueText(d)]);
+  if (x.gd !== null && x.gd <= EXPIRY_DAYS) out.push(['', x.gd < 0 ? '期限の目安を過ぎたかも' : '期限の目安が近い']); // 予測は控えめに
+  if (st === 'low') out.push(['amb', listed && !due ? '少ない。買い物に入っています' : '少ない']);
+  else if (listed && !(st === 'none' && done)) out.push(['', '買い物に入っています']);
   return out;
 }
-// 置き場所でまとめる: LOCS の順 → 一覧にない置き場所(多い順) → 置き場所なし
-function groupByLoc(list) {
-  const by = new Map();
-  for (const x of list) { if (!by.has(x.loc)) by.set(x.loc, []); by.get(x.loc).push(x); }
-  const extra = [...by.keys()].filter((k) => k && !LOCS.includes(k)).sort((a, b) => by.get(b).length - by.get(a).length || a.localeCompare(b, 'ja'));
-  const out = [];
-  for (const k of [...LOCS, ...extra, '']) {
-    const a = by.get(k); if (!a) continue;
-    const li = k ? locInfoP(k) : NOLOC;
-    out.push({ key: li.name, name: li.name, room: k ? roomOf(k) : '', icon: li.icon, place: true, none: !k, items: a, hint: k ? '' : '置き場所をつけると、冷蔵庫など場所ごとに見られます。' });
-  }
-  return out;
+// 1行: 品名と状態の文字、右にボタン1つ。where=置き場所も書く
+function rowHtml(x, where) {
+  const { i } = x, st = statusOf(x), done = rowDone.has(i.id), cnt = isCounted(i), n = esc(i.name), on = i.qty > 0;
+  const text = st.map(([c, t]) => `<span class="${c}">${t}</span>`).concat(where ? [`<span>${esc(x.li.name || '場所なし')}</span>`] : []).join('<span aria-hidden="true"> ・ </span>');
+  return `<div class="it" data-id="${esc(i.id)}"><div class="mid"><button type="button" class="info" data-edit aria-label="${n}を直す"><span class="nm">${n}</span>${text ? `<span class="st">${text}</span>` : ''}</button>${done && on ? `<button type="button" class="link" data-undo aria-label="${n}を元に戻す">元に戻す</button>` : ''}</div>`
+    + (cnt && on ? `<button type="button" class="num" data-num aria-label="${n} 残り${esc(i.qty)}。数を直す">${esc(i.qty)}</button>` : '')
+    + (on ? `<button type="button" class="b" data-use aria-label="${n}${cnt ? 'を1つ使った' : 'がなくなった'}">${cnt ? '使った' : 'なくなった'}</button>` : done ? `<button type="button" class="b" data-undo aria-label="${n}を元に戻す">元に戻す</button>` : '') + '</div>';
 }
-function groupHtml(g, n, ctx, closed) {
-  const nl = g.items.filter((x) => x.low).length, ne = g.items.filter((x) => x.near).length, id = `g-${ctx}-${n}`, shut = closed.has(g.key);
-  const colors = g.place ? '--gbg:var(--place-bg);--gfg:var(--place-fg)' : `--gbg:var(--c-${g.color}-bg);--gfg:var(--c-${g.color}-fg)`;
-  const body = g.subs ? g.subs.map(([sn, arr]) => `<h4 class="sh">${esc(sn)}<span>${arr.length}品</span></h4>${arr.map((x) => rowHtml(x, ctx)).join('')}`).join('') : g.items.map((x) => rowHtml(x, ctx)).join('');
-  const nx = g.items.filter(needsExp).length, xb = nx ? `<div class="gx"><button type="button" class="gxb" data-gx="${esc(g.key)}" data-gn="${g.none ? '1' : ''}" aria-label="${esc(g.name)}の、期限が未設定の${nx}品に期限を入れる"><span class="gxn">⏰ 期限なし ${nx}</span><span class="gxt">期限を入れる ›</span></button></div>` : '';
-  const add = g.none ? '' : `<button type="button" class="gadd" data-gadd="${esc(g.key)}" aria-label="${esc(g.name)}に品を追加"><span aria-hidden="true">＋</span><span class="gat">追加</span></button>`;
-  return `<section class="lg" style="${colors}"><div class="gw"><h3 class="gh"><button data-fold="${esc(g.key)}" aria-expanded="${!shut}" aria-controls="${id}"><span class="ic" aria-hidden="true">${g.icon}</span><span class="gn">${g.room ? `<span class="gpr">${esc(g.room)} › </span>` : ''}${esc(g.name)}<span class="ct">${g.items.length}品</span></span><span class="gr"><span class="bdg">${nl ? `<span class="hb low">足りない ${nl}</span>` : ''}${ne ? `<span class="hb exp">期限 ${ne}</span>` : ''}</span><span class="chev" aria-hidden="true">${CHEV}</span></span></button></h3>${add}</div>`
-    + `<div class="gbody" id="${id}" ${shut ? 'hidden' : ''}>${g.hint ? `<p class="gnote">${g.hint}</p>` : ''}${body}${xb}</div></section>`;
-}
-
-function renderStock(v) {
-  destroyPlan();
-  if (!items.length && viewMode !== 'plan') {
-    v.innerHTML = `<h2 class="vh">在庫一覧</h2><div class="empty"><div class="big" aria-hidden="true">📦</div><p class="tt">まだ登録がありません</p><p>最初の1品を追加してみましょう。</p><button class="b p" id="e-add">品目を追加</button><br><button class="b" id="e-imp">レシートやバーコードでまとめて追加</button><br><button class="b" id="e-plan">🏠 間取りを作る(部屋と収納場所)</button></div>`;
-    $('#e-add').onclick = () => editDialog(); $('#e-imp').onclick = () => { tab = 'import'; render(); };
-    $('#e-plan').onclick = () => { viewMode = 'plan'; lsSet('hs-view', viewMode); render(); };
-    return;
-  }
-  v.innerHTML = `<h2 class="vh">在庫一覧</h2><div class="srow"><div class="sw"><input id="q" type="search" enterkeyhint="search" placeholder="さがす(ひらがなでもOK)" aria-label="品名でさがす" autocomplete="off" value="${esc(q)}"><button class="x" id="qx" aria-label="入力を消す" ${q ? '' : 'hidden'}>×</button></div><button class="b" id="scan" aria-label="バーコードで追加">📷</button><button class="b" id="sortb" aria-controls="tools" aria-expanded="${toolsOpen}" aria-label="並び替えと、見出しの開閉">⇅<small>並び</small></button></div>
-  <div class="sum" id="sum" role="group" aria-label="状態でしぼりこむ">${FILTERS.map(([f, c, l]) => `<button class="sc ${c}" data-f="${f}" aria-pressed="false"><span class="n"></span><span class="l">${l}</span></button>`).join('')}</div>
-  <div class="seg" id="segw" role="group" aria-label="表示のしかた">${VIEWS.map(([k, t]) => `<button data-mode="${k}" aria-pressed="false">${t}</button>`).join('')}</div>
-  <div class="tools" id="tools" hidden><select id="srt" aria-label="並び替え">${SORTS.map(([k, t]) => `<option value="${k}">${t}</option>`).join('')}</select><button class="fold" id="foldall"></button></div>
-  <div class="filt" id="filt" hidden><span class="t" id="filt-t" role="status"></span><button class="b" data-clear>解除</button></div><div id="lst"></div><div id="fp" hidden></div>`;
-  const reset = () => { hold.until = 0; tmpClosed = new Set(); };
-  const clearAll = () => { q = filterKey = ''; $('#q').value = ''; $('#qx').hidden = true; reset(); renderList(); $('#sum [data-f=""]').focus({ preventScroll: true }); };
-  $('#q').oninput = (e) => { q = e.target.value; $('#qx').hidden = !q; reset(); renderList(); };
-  $('#qx').onclick = () => { q = ''; $('#q').value = ''; $('#qx').hidden = true; reset(); renderList(); $('#q').focus(); };
-  $('#sum').onclick = (e) => { const b = e.target.closest('[data-f]'); if (!b) return; filterKey = b.dataset.f === filterKey ? '' : b.dataset.f; reset(); renderList(); };
-  $('#segw').onclick = (e) => {
-    const b = e.target.closest('[data-mode]'); if (!b || b.dataset.mode === viewMode) return;
-    viewMode = b.dataset.mode; lsSet('hs-view', viewMode); reset();
-    if (!items.length) return render(); // 品目が空のとき、間取りから戻ると「まだ登録がありません」の画面にする
-    renderList();
-    const y = $('#sum').getBoundingClientRect().top + scrollY - 8; if (scrollY > y) scrollTo(0, Math.max(0, y)); // 一覧の先頭が見える所まで戻す
-  };
-  $('#sortb').onclick = () => { toolsOpen = !toolsOpen; $('#sortb').setAttribute('aria-expanded', toolsOpen); $('#tools').hidden = !toolsOpen; };
-  $('#srt').onchange = (e) => { sortKey = e.target.value; lsSet('hs-sort', sortKey); reset(); renderList(); };
-  $('#foldall').onclick = () => {
-    const bs = [...$('#lst').querySelectorAll('[data-fold]')], shut = !bs.every((b) => b.getAttribute('aria-expanded') === 'false');
-    bs.forEach((b) => setOpen(b, !shut)); saveFold(); syncFoldBtn();
-  };
-  $('#filt [data-clear]').onclick = clearAll;
-  $('#scan').onclick = barcodeAdd;
-  $('#lst').onclick = (e) => {
-    const t = e.target.closest('button'); if (!t) return;
-    if (t.dataset.gadd !== undefined) { // 見出しの＋: その場所/分類を追加先にして、追加ダイアログを開く(固定中なら固定のまま)
-      setCtx(viewMode === 'loc' ? { location: t.dataset.gadd, category: '', sub: '' } : { category: t.dataset.gadd, sub: '', location: '' }); return editDialog();
-    }
-    if (t.dataset.gx !== undefined) { const k = t.dataset.gn ? '' : t.dataset.gx; return expiryRound(viewMode === 'loc' ? { loc: k, label: t.dataset.gx } : { cat: k, label: t.dataset.gx }); } // 見出しの「期限なし N」: その場所/分類の期限未設定の品を1品ずつ
-    if (t.dataset.fold !== undefined) { setOpen(t, t.getAttribute('aria-expanded') !== 'true'); saveFold(); syncFoldBtn(); return; }
-    if (t.dataset.clear !== undefined) return clearAll();
-    rowAction(t);
-  };
-  renderList();
-}
-// 品目の行のボタン(編集・数量・−/＋)。在庫の一覧と、間取りの収納場所のシートで共通。操作したら true
-const zeroedAt = new Map(); // − で 0 個にした時刻
+// 品の行のボタン。一覧と、間取りの収納場所のシートで共通。操作したら true
 function rowAction(t) {
   const row = t.closest('.it'), it = row && items.find((x) => x.id === row.dataset.id); if (!it) return false;
-  if (t.dataset.edit !== undefined) editDialog(it);
-  else if (t.dataset.q !== undefined) editDialog(it, null, 'q');
-  else if (t.dataset.d) {
-    const qty = Math.max(0, it.qty + +t.dataset.d); if (qty === it.qty) return true;
-    hold.until = Date.now() + 6000;
-    const next = { ...it, qty };
-    if (qty === 0) zeroedAt.set(it.id, Date.now());
-    const drop = it.qty <= 0 && expiryDays(it, Date.now()) < 0 && !(Date.now() - zeroedAt.get(it.id) < 60000); // 押し間違いを戻す＋では消さない
-    if (drop) putExpiry(next, {});
-    saveQty(it, next).catch(() => {});
-    toast(`${it.name}: ${it.qty} → ${qty}${!isLow(it) && isLow({ ...it, qty }) ? '(買い物リストに入れました)' : ''}${drop ? '(古い期限を消しました)' : ''}`, () => save(it));
+  if (t.dataset.edit !== undefined) itemSheet(it);
+  else if (t.dataset.num !== undefined) itemSheet(it, true);
+  else if (t.dataset.use !== undefined) {
+    const after = recQty(it, useOne(it)); tapT = Date.now();
+    rowDone.set(it.id, [...(rowDone.get(it.id) || []), { before: it, after, early: earlyUse([it]).length > 0 }]); if (!after.qty) zeroedAt.set(it.id, Date.now());
+    save(after).catch(() => {});
+    sayLive(after.qty ? `${it.name}は残り${after.qty}` : `${it.name}がなくなりました${onList(after) ? '。買い物に入れました' : ''}`);
+  } else if (t.dataset.undo !== undefined && lateTap()) {
+    const a = rowDone.get(it.id); if (!a?.length) return true;
+    const op = a.pop(); if (!a.length) rowDone.delete(it.id);
+    undoOp(op).catch(() => {}); sayLive(`${it.name}を元に戻しました`);
   }
   return true;
 }
 
-// 見出しの開閉(一覧は作り直さない=フォーカスもスクロールも動かない)。絞り込み中は保存しない
-const closedSet = () => (filterKey || fold(q) ? tmpClosed : foldS[viewMode]);
-function setOpen(btn, open) {
-  btn.setAttribute('aria-expanded', open); $(`#${btn.getAttribute('aria-controls')}`).hidden = !open;
-  const s = closedSet(); open ? s.delete(btn.dataset.fold) : s.add(btn.dataset.fold);
-}
-function saveFold() {
-  if (filterKey || fold(q)) return;
-  const keys = new Set([...$('#lst').querySelectorAll('[data-fold]')].map((b) => b.dataset.fold)); // 今ない見出しのキーはここで掃除
-  foldS[viewMode] = new Set([...foldS[viewMode]].filter((k) => keys.has(k)));
-  lsSet('hs-fold', JSON.stringify({ cat: [...foldS.cat], loc: [...foldS.loc] }));
-}
-function syncFoldBtn() {
-  const bs = [...$('#lst').querySelectorAll('[data-fold]')], all = bs.length > 0 && bs.every((b) => b.getAttribute('aria-expanded') === 'false'), f = $('#foldall');
-  f.hidden = viewMode === 'flat'; f.textContent = all ? 'すべて開く' : 'すべてたたむ'; f.setAttribute('aria-label', all ? 'すべての見出しを開く' : 'すべての見出しをたたむ');
+function renderStock(v) {
+  if (!items.length) {
+    v.innerHTML = `<div class="top"><h2 class="grow">家にあるもの</h2>${SETB}</div><div class="empty"><p class="tt">まだ何も入っていません</p><p>下の「バーコードで追加」を押して、家にある品をかざしてください。</p><button type="button" class="b" id="e-add">名前で追加</button><br><button type="button" class="b" data-go="import">レシートなど、ほかの入れ方</button></div>`;
+    $('#e-add').onclick = () => nameDialog(); return;
+  }
+  v.innerHTML = `<h2 class="vh">家にあるもの</h2><div class="top"><div class="sw"><svg aria-hidden="true"><use href="#i-find"/></svg><input id="q" type="search" enterkeyhint="search" placeholder="家にあるか さがす" aria-label="家にあるか さがす" autocomplete="off" value="${esc(q)}"><button type="button" class="x" id="qx" aria-label="入力を消す" ${q ? '' : 'hidden'}>×</button></div>${SETB}</div>
+  <div id="early"></div><div id="locs" class="locs" role="group" aria-label="場所でしぼる"></div><div id="lst"></div>`;
+  const setQ = (s) => { q = s; $('#qx').hidden = !q; if ($('#q').value !== q) $('#q').value = q; renderList(); };
+  $('#q').oninput = (e) => setQ(e.target.value);
+  $('#qx').onclick = () => { setQ(''); $('#q').focus(); };
+  $('#locs').onclick = (e) => { const b = e.target.closest('[data-l]'); if (b) { locF = b.dataset.l; renderList(); } };
+  $('#early').onclick = $('#lst').onclick = (e) => {
+    const t = e.target.closest('button'); if (!t) return;
+    const a = t.dataset.a;
+    if (a === 'early') { earlyAll = !earlyAll; renderList(); } else if (a === 'want') { addWant(q.trim()); setQ(''); } else if (a === 'add') nameDialog(q.trim());
+    else rowAction(t);
+  };
+  $('#lst').addEventListener('toggle', (e) => { if (e.target.id === 'out') outOpen = e.target.open; }, true);
+  renderList();
 }
 
 function renderList() {
-  const plan = viewMode === 'plan';
-  $('#segw').querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.mode === viewMode));
-  for (const e of ['.srow', '#sum', '#lst']) $(e).hidden = plan; // 間取りには、検索・並び替え・要約チップは使わない
-  $('#tools').hidden = plan || !toolsOpen; $('#sortb').classList.toggle('on', sortKey !== 'std'); // 並びが標準以外なら、ボタンに色を付けて分かるようにする
-  $('#fp').hidden = !plan;
-  if (plan) { $('#filt').hidden = true; return showPlan(); }
-  if (planHost) { destroyPlan(); $('#fp').innerHTML = ''; }
-  const el = $('#lst'), now = Date.now(), fq = fold(q), filtering = !!(filterKey || fq);
-  const infos = items.map((i) => infoOf(i, now));
-  let nLow = 0, nNear = 0;
-  for (const x of infos) { if (x.low) nLow++; if (x.near) nNear++; }
-  const list = infos.filter((x) => (!filterKey || (filterKey === 'low' ? x.low : x.near)) && (!fq || fold(x.i.name).includes(fq)));
-  const held = now < hold.until;
-  if (held) { const ix = new Map(hold.ids.map((id, n) => [id, n])); list.sort((a, b) => (ix.get(a.i.id) ?? 1e9) - (ix.get(b.i.id) ?? 1e9)); }
-  else list.sort(SORT_CMP(now)[sortKey]);
-  hold.ids = list.map((x) => x.i.id);
-  // 再描画で消える要素にフォーカスがあったら、同じ品目の同じボタンへ戻す(連続して押せるように)
-  const ae = document.activeElement, fk = ae && el.contains(ae) ? (ae.dataset.fold !== undefined ? { fold: ae.dataset.fold } : { id: ae.closest('.it')?.dataset.id, sel: ae.dataset.d ? `[data-d="${ae.dataset.d}"]` : ae.matches('[data-q]') ? '[data-q]' : '[data-edit]' }) : null;
-  // 上の部品は作り直さず、属性と数字だけ更新する
-  $('#sum').querySelectorAll('[data-f]').forEach((b) => {
-    const f = b.dataset.f, n = f === 'low' ? nLow : f === 'exp' ? nNear : items.length, l = FILTERS.find((x) => x[0] === f)[2];
-    b.querySelector('.n').textContent = n; b.setAttribute('aria-pressed', f === filterKey); b.setAttribute('aria-label', `${l} ${n}品`);
-  });
-  $('#segw').querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.mode === viewMode));
-  $('#srt').value = sortKey;
-  const ft = [filterKey && `「${filterKey === 'low' ? '足りない' : '期限が近い'}」`, q.trim() && `「${q.trim()}」`].filter(Boolean).join('と') + `で絞り込み中: ${list.length}品`;
-  $('#filt').hidden = !filtering; if ($('#filt-t').textContent !== ft) $('#filt-t').textContent = ft;
+  const now = Date.now(), all = items.map((i) => infoOf(i, now)).sort(byName), word = q.trim(), searching = !!fold(q);
+  // 再描画で消える要素にフォーカスがあったら、同じ品の同じボタンへ戻す
+  const ae = document.activeElement, box = ae?.closest?.('#early,#lst,#locs'), fk = box && { box: `#${box.id}`, id: ae.closest('.it')?.dataset.id, l: ae.dataset.l, sel: ae.dataset.edit !== undefined ? '[data-edit]' : ae.dataset.num !== undefined ? '[data-num]' : '[data-use],.b[data-undo]' };
+  $('#early').hidden = $('#locs').hidden = searching;
+  const early = earlyUse(items, now), ids = new Set(early.map((x) => x.item.id));
+  const el = all.filter((x) => ids.has(x.i.id) || (rowDone.has(x.i.id) && rowDone.get(x.i.id)[0].early)).sort((a, b) => dueOf(a) - dueOf(b) || byName(a, b));
+  const top = earlyAll ? el : el.slice(0, 3);
+  setHtml($('#early'), !el.length ? '' : `<section class="warnb" aria-labelledby="ea-h"><h3 id="ea-h">早めに使うもの</h3><p class="sub">${locF ? '家じゅうの、期限が近い品です' : '期限が近い品(下の一覧には出しません)'}</p>${top.map((x) => rowHtml(x, true)).join('')}${el.length > 3 ? `<button type="button" class="b wide" data-a="early" aria-expanded="${earlyAll}">${earlyAll ? '少なく見る' : `全部見る(${el.length}品)`}</button>` : ''}</section>`);
+  const names = [...new Set(all.map((x) => x.loc))], order = [...LOCS.filter((l) => names.includes(l)), ...names.filter((l) => l && !LOCS.includes(l)).sort((a, b) => a.localeCompare(b, 'ja'))];
+  if (locF && !order.includes(locF)) locF = '';
+  setHtml($('#locs'), order.length < 2 && !locF ? '' : ['', ...order].map((l) => `<button type="button" class="loc" data-l="${esc(l)}" aria-pressed="${l === locF}">${l ? esc(l) : 'すべて'}</button>`).join(''));
   let html;
-  if (!list.length) {
-    const none = q.trim() && !filterKey ? `<div class="big" aria-hidden="true">🔍</div><p class="tt">「${esc(q.trim())}」は見つかりません</p><p>ひらがなでも探せます。ほかの言葉や、短い言葉で試してください。</p>`
-      : filterKey === 'low' ? `<div class="big" aria-hidden="true">🎉</div><p class="tt">足りないものはありません</p><p>なくなった品も、残りわずかの品もありません。</p>`
-      : filterKey === 'exp' ? `<div class="big" aria-hidden="true">👍</div><p class="tt">期限が近いものはありません</p><p>7日以内に期限が来る品はありません。</p>`
-      : `<div class="big" aria-hidden="true">🔍</div><p class="tt">条件に合う品はありません</p>`;
-    html = `<div class="empty">${none}<button class="b p" data-clear>${q.trim() && !filterKey ? '検索を消す' : 'すべての品を見る'}</button></div>`;
-  } else if (viewMode === 'flat') html = list.map((x) => rowHtml(x, 'flat')).join('');
-  else {
-    const closed = closedSet(), gs = viewMode === 'cat' ? groupByCat(list, held) : groupByLoc(list);
-    html = gs.map((g, n) => groupHtml(g, n, viewMode, closed)).join('');
+  if (searching) {
+    const r = search(items, q), pick = (a) => { const s = new Set(a.map((i) => i.id)); return all.filter((x) => s.has(x.i.id)).sort((a, b) => (a.i.qty > 0 ? 0 : 1) - (b.i.qty > 0 ? 0 : 1) || byName(a, b)); };
+    html = r.hits.length ? `<div class="sec" role="status">「${esc(word)}」 ${r.hits.length}品</div>${pick(r.hits).map((x) => rowHtml(x, true)).join('')}`
+      : `<div class="nohit" role="status"><p class="tt">「${esc(word)}」は家にありません</p><p class="sub">この名前の品は、まだ入っていません。</p></div>${r.maybe.length ? `<div class="sec">もしかして</div>${pick(r.maybe).map((x) => rowHtml(x, true)).join('')}` : ''}<div class="two"><button type="button" class="b" data-a="want">買い物に書き足す</button><button type="button" class="b" data-a="add">家にあるので追加</button></div>`;
+  } else {
+    const list = all.filter((x) => !locF || x.loc === locF), on = (x) => x.i.qty > 0 || rowDone.has(x.i.id), out = list.filter((x) => !on(x)), shown = new Set(locF ? [] : top), here = list.filter((x) => on(x) && !shown.has(x)); // 「すべて」では、上の枠に出した品を下で繰り返さない
+    const grp = (l) => { const a = here.filter((x) => x.loc === l); return a.length ? `<section><h3 class="sec">${l ? `${roomOf(l) ? `<span class="sub">${esc(roomOf(l))} </span>` : ''}${esc(l)}` : '場所を決めていないもの'}</h3>${a.map((x) => rowHtml(x)).join('')}</section>` : ''; };
+    html = ([...order, ''].map(grp).join('') || (shown.size ? '' : '<p class="nohit sub">ここには、いま何もありません。</p>'))
+      + (out.length ? `<details class="out" id="out"${outOpen ? ' open' : ''}><summary>いま無いもの ${out.length}品</summary>${out.map((x) => rowHtml(x)).join('')}</details>` : '');
   }
-  el.innerHTML = html;
-  syncFoldBtn();
-  if (fk) {
-    const t = fk.fold !== undefined ? [...el.querySelectorAll('[data-fold]')].find((b) => b.dataset.fold === fk.fold) : [...el.querySelectorAll('.it')].find((r) => r.dataset.id === fk.id)?.querySelector(fk.sel);
-    t?.focus({ preventScroll: true });
-  }
+  setHtml($('#lst'), html);
+  if (fk && !document.activeElement?.closest?.('#early,#lst,#locs')) (fk.l !== undefined ? [...document.querySelectorAll('#locs [data-l]')].find((b) => b.dataset.l === fk.l) : fk.id && [...document.querySelectorAll(`${fk.box} .it`)].find((r) => r.dataset.id === fk.id)?.querySelector(fk.sel))?.focus({ preventScroll: true });
 }
+const dueOf = (x) => expiryDays(x.i) ?? 1e9;
 
 // ---------- 間取り(部屋と収納場所を四角で置く画面。js/floorplan-ui.js を使うときだけ読む) ----------
 let fpP = null, planCtl = null, planHost = null;
-const planRows = (list, ctx = 'loc') => { const now = Date.now(); return list.map((i) => infoOf(i, now)).sort(SORT_CMP(now).std).map((x) => rowHtml(x, ctx)).join(''); };
-const addAt = (name) => setCtx({ location: name, category: '', sub: '', sticky: true }); // その場所を追加先(固定)にする
+const planRows = (list) => list.map((i) => infoOf(i)).sort((a, b) => (a.i.qty > 0 ? 0 : 1) - (b.i.qty > 0 ? 0 : 1) || byName(a, b)).map((x) => rowHtml(x)).join('');
+const addAt = (name) => setCtx({ location: name, category: '', sub: '', sticky: false }); // この追加のあいだだけ、その場所に入れる
 const planEnv = {
   sync: () => sync, items: () => items, ctx: () => addCtx,
   status: () => ({ ready: layoutReady, pending: pendL, error: layoutErr }),
-  toast, save: (rec) => save(rec), rows: planRows, rowClick: rowAction, edit: (it) => editDialog(it),
-  add: (name) => { addAt(name); editDialog(); }, scan: (name) => { addAt(name); barcodeAdd(); },
+  toast, move: (i, name) => change(i.id, (x) => ({ ...x, location: name })), undo: undoAll, rows: planRows, rowClick: rowAction, edit: (it) => itemSheet(it),
+  add: (name) => { addAt(name); nameDialog(); }, scan: (name) => { addAt(name); barcodeAdd(); },
 };
+function renderPlan(v) { v.innerHTML = `${subHead('間取り', 'family')}<div id="fp"></div>`; showPlan(); }
 function destroyPlan() { planCtl?.destroy(); planCtl = null; planHost = null; }
 function showPlan() {
   const host = $('#fp');
@@ -544,19 +457,24 @@ function showPlan() {
   (fpP ||= import('./floorplan-ui.js')).then((m) => { if (planHost === host && host.isConnected) planCtl = m.mountPlan(host, planEnv); },
     () => { fpP = null; if (planHost === host) { planHost = null; host.innerHTML = '<div class="empty">間取りの画面を読み込めませんでした。通信を確認して、もう一度お試しください。</div>'; } });
 }
-const setPend = () => { syncMsg = pendI || pendL ? ' ・ 同期中…' : ''; };
+// 送信待ち。すぐ届くのがふつうなので、5秒たっても届かないときだけ上の帯で知らせる
+let pendT = 0;
+const setPend = () => {
+  if (!pendI && !pendL) { clearTimeout(pendT); pendT = 0; syncMsg = ''; return; }
+  pendT ||= setTimeout(() => { if (pendI || pendL) { syncMsg = 'まだ家族に届いていません(つながると送ります)'; paintWho(); } }, 5000);
+};
 // 間取りの受信(家の `layout` が変わった/お試しモードで保存した)。sync.layout が補正済みの画面用の間取り
 function gotLayout(remote, m) {
   sync.receive(remote); layoutReady = true; layoutErr = false; pendL = !!m?.pending; setPend();
   const key = JSON.stringify(sync.layout) + pendL;
-  if (key === lastLKey) return $('#who').textContent = whoText();
+  if (key === lastLKey) return paintWho();
   lastLKey = key; lv++;
-  if (tab === 'stock' && state.household) render(); else $('#who').textContent = whoText();
+  if (['stock', 'plan'].includes(tab) && state.household) render(); else paintWho();
 }
 function startLayout(hid) {
   stopLayout(); layoutHid = hid; if (!hid) return;
   sync = createSync((patch) => store.saveLayoutPatch(patch));
-  layoutUnsub = store.subscribeLayout(gotLayout, (e) => { layoutErr = true; syncMsg = ' ・ ⚠同期エラー'; toast(`間取りを同期できません: ${e.code || e.message}`); render(); });
+  layoutUnsub = store.subscribeLayout(gotLayout, (e) => { layoutErr = true; syncMsg = '家族と同期できていません'; toast(`間取りを同期できません: ${e.code || e.message}`); render(); });
 }
 function stopLayout() {
   layoutUnsub?.(); layoutUnsub = null; layoutHid = null; destroyPlan();
@@ -571,119 +489,124 @@ function reloadLocalLayout() {
 addEventListener('storage', (e) => { if (e.key === 'hs-layout') reloadLocalLayout(); });
 try { if (localStorage.getItem('hs-test') === '1') window.__hsLayoutReload = reloadLocalLayout; } catch {}
 
-// 買い足した保存。使い切っていた品の期限は前の品のものなので消し、自動予測がオンなら入れ直す
+// 買い足した品。使い切っていた品の期限は前の品のものなので消し、自動予測がオンなら入れ直す。操作の記録 {before, after} を返す
 function restock(old, next) {
   const stale = old.qty <= 0 && !!old.expiry;
   if (stale) putExpiry(next, {});
-  const saved = saveQty(old, next, { via: 'buy' }); // 帰宅後の取り込みで二重に足さないよう、「買った」の印を残す
+  const op = { before: old, after: recQty(old, next, { via: 'buy' }) }; // 帰宅後の取り込みで二重に足さないよう、「買った」の印を残す
   if (stale && autoExp()) predictSafe({ name: next.name, category: next.category, sub: next.sub, location: next.location }).then((p) => {
     const r = autoPred(p), cur = items.find((x) => x.id === old.id);
-    if (r && cur && cur.qty > 0 && !cur.expiry) save(putExpiry({ ...cur }, { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() })).catch(() => {}); // 取り消し済み(期限が戻っている)なら何もしない
+    if (!r || !cur || !(cur.qty > 0) || cur.expiry || bought.get(old.id) !== op) return; // 取り消し済み(期限が戻っている)なら何もしない
+    const S = { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() };
+    putExpiry(op.after, S); boughtSave(); save(putExpiry({ ...cur }, S)).catch(() => {});
   });
-  return saved;
+  return op;
 }
 
-// 買い物: 「買った」を押した品はその場に残して(取り消し線)、押し間違いはすぐ戻せる。タブを離れると消える
-const shopDone = new Map(); // id -> {old, sec, idx}
+// ---------- 買い物 ----------
+// 今日「買った」を押した品: id → {before, after}。画面を移っても、開き直しても残す(端末ごと hs-bought。家と日付が違えば捨てる)
+const bought = new Map(), BKEY = 'hs-bought'; let boughtDay = '', shopEdit = false;
+function boughtSave() { try { localStorage.setItem(BKEY, JSON.stringify({ hid: curHid, day: boughtDay, rows: [...bought] })); } catch {} }
+function boughtLoad() {
+  bought.clear(); boughtDay = todayStr();
+  try { const o = JSON.parse(localStorage.getItem(BKEY)); if (o?.hid === curHid && o.day === boughtDay) for (const [id, op] of o.rows) if (op?.after?.id === id) bought.set(id, op); } catch {}
+}
+// 買った印が生きているか(そのあと減った・もう一度書き足した品は、また「買うもの」に戻す)
+const isBought = (i) => { const op = bought.get(i.id); return !!op && i.qty >= op.after.qty && !isWanted(i); };
+const buyList = () => items.filter((i) => onList(i) && !isBought(i));
+const homeText = (i) => { const s = stateOf(i); return s === 'none' ? '家にない' : isCounted(i) ? `家に${esc(i.qty)}つ` : s === 'low' ? '家に少し' : '家にある'; };
+
 // 欄は作り直さない(家族の更新で描き直しても、入力中の文字が消えないように)
 function renderShop(v) {
   if (!$('#wlist')) {
-    v.innerHTML = `<h2 class="vh">買い物リスト</h2><form id="wf" class="wadd" autocomplete="off"><input id="wn" list="w-names" enterkeyhint="done" placeholder="買うものをメモ(例: ラップ)" aria-label="買うものをメモ"><button type="submit" class="b p">足す</button></form><datalist id="w-names"></datalist><div id="wlist"></div>`;
+    v.innerHTML = `<div class="top"><h2 class="grow" id="sh-t" role="status"></h2>${SETB}</div><form id="wf" class="wadd" autocomplete="off"><input id="wn" list="w-names" enterkeyhint="done" placeholder="買うものを書き足す" aria-label="買うものを書き足す"><button type="submit" class="b p">足す</button></form><datalist id="w-names"></datalist><div id="wlist"></div>`;
     $('#wf').onsubmit = (e) => { e.preventDefault(); const name = $('#wn').value.trim(); if (!name) return $('#wn').focus(); $('#wn').value = ''; addWant(name); };
+    $('#wlist').onclick = (e) => { const b = e.target.closest('button'); if (b) shopAction(b); };
+    $('#wlist').addEventListener('toggle', (e) => { if (e.target.id === 'soon') soonOpen = e.target.open; }, true);
   }
-  $('#w-names').innerHTML = items.map((i) => `<option value="${esc(i.name)}">`).join('');
-  const el = $('#wlist'), catOf = (i) => canonCategory(i.category, guessClass(i.name).category);
-  const order = (i) => { const n = CATS.indexOf(catOf(i)); return n < 0 ? CATS.length : n; };
-  const byCat = (rows) => rows.sort((a, b) => order(a.i) - order(b.i) || a.i.name.localeCompare(b.i.name, 'ja')); // 売り場を回りやすいように分類の順
-  const want = items.filter(isWanted), low = items.filter((i) => isLow(i) && !isWanted(i));
-  const secs = [byCat(want.map((i) => ({ i }))), byCat(low.filter((i) => i.minQty > 0).map((i) => ({ i }))), byCat(low.filter((i) => !(i.minQty > 0)).map((i) => ({ i }))),
-    getPlan().soonOut.filter((x) => !isLow(x.item) && !isWanted(x.item) && !isNoBuy(x.item)).map((x) => ({ i: x.item, days: x.days }))];
-  for (const [id, m] of shopDone) { const cur = items.find((x) => x.id === id); if (cur && !secs.flat().some((r) => r.i.id === id)) secs[m.sec].splice(Math.min(m.idx, secs[m.sec].length), 0, { i: cur }); }
-  const row = ({ i, days }, sec, idx) => {
-    const dn = shopDone.get(i.id), nm = `<div class="nm"><span aria-hidden="true">${catOf(i) ? catInfo(catOf(i)).icon : UNCAT.icon}</span> ${esc(i.name)}</div>`;
-    if (dn) return `<div class="card row done"><div class="grow">${nm}<div class="sub">買いました(いま ${i.qty}個)</div></div><button class="b" data-more="${i.id}" aria-label="${esc(i.name)}をもう1つ足す">＋1</button><button class="b" data-undo="${i.id}" aria-label="${esc(i.name)}の「買った」を取り消す">元に戻す</button></div>`;
-    const sub = sec === 0 ? `いま ${i.qty}個${i.want?.by ? ` ・ ${esc(i.want.by)}さんのメモ` : ''}` : sec === 1 ? `残り ${i.qty}個 ・ ${i.minQty}個以下で表示` : sec === 2 ? '<span class="warn">なくなりました</span>' : `残り ${i.qty}個 ・ <span class="warn">${i.qty > 0 ? etaText(days) : '切れています'}</span>`;
-    const skip = sec === 0 ? `<button class="link" data-unwant="${i.id}" aria-label="${esc(i.name)}をメモから消す">メモから消す</button>` : sec === 2 ? `<button class="link" data-nobuy="${i.id}" aria-label="${esc(i.name)}はもう買わない">もう買わない</button>` : '';
-    return `<div class="card row"><div class="grow">${nm}<div class="sub">${sub}</div>${skip}</div><button class="b p" data-id="${i.id}" data-sec="${sec}" data-idx="${idx}" aria-label="${esc(i.name)}を買った(+${i.buyQty || 1}個)">買った +${i.buyQty || 1}</button></div>`;
+  if (boughtDay !== todayStr()) boughtLoad(); // 日付が変わった
+  setHtml($('#w-names'), items.map((i) => `<option value="${esc(i.name)}">`).join(''));
+  const catOf = (i) => canonCategory(i.category, guessClass(i.name).category), rank = (c) => { const n = CATS.indexOf(c); return c ? (n < 0 ? CATS.length : n) : CATS.length + 1; };
+  const rows = items.filter((i) => onList(i) || isBought(i)).map((i) => ({ i, c: catOf(i) })).sort((a, b) => rank(a.c) - rank(b.c) || a.c.localeCompare(b.c, 'ja') || byName(a, b)); // 売り場を回りやすいように分類の順
+  const left = rows.filter((r) => !isBought(r.i)).length;
+  const row = ({ i }, text) => {
+    const n = esc(i.name), nm = `<span class="grow nm">${n}${i.want?.by && isWanted(i) ? `<small>${esc(i.want.by)}さんが書きました</small>` : ''}${i.buyQty > 1 && !isBought(i) ? `<small>${i.buyQty}つ買う</small>` : ''}</span>`;
+    if (isBought(i)) return `<div class="li done" data-id="${esc(i.id)}"><span class="ckb" aria-hidden="true"><svg><use href="#i-ok"/></svg></span>${nm}<button type="button" class="b" data-undo aria-label="${n}の「買った」を取り消す">元に戻す</button></div>`;
+    if (shopEdit) return `<div class="li" data-id="${esc(i.id)}">${nm}<span class="offs"><button type="button" class="b" data-off aria-label="${n}を今回だけ外す">今回だけ外す</button>${memoOnly(i) ? '' : `<button type="button" class="b" data-stop aria-label="${n}はもう買わない">もう買わない</button>`}</span></div>`;
+    return `<button type="button" class="li" data-id="${esc(i.id)}" data-buy aria-label="${n}を買った(${homeText(i)})"><span class="ckb" aria-hidden="true"></span>${nm}<span class="sub">${text || homeText(i)}</span></button>`;
   };
-  const [memo, list, out, soon] = secs, total = memo.length + list.length + out.length + soon.length;
-  const part = (title, note, rows, sec) => (rows.length ? `<h3 class="sec">${title}</h3>${note ? `<p class="sub">${note}</p>` : ''}` + rows.map((r, n) => row(r, sec, n)).join('') : '');
-  el.innerHTML = (total ? '' : '<div class="empty">買い足すものはありません 🎉<br><span class="sub">使い切った品と、残りが少なくなった品がここに出ます</span></div>')
-    + part('メモした品', '', memo, 0)
-    + part('残りわずか', '決めた数(買い足しライン)以下になった品です。', list, 1)
-    + part('なくなった品', 'もう要らない品は「もう買わない」で外せます(在庫には残ります)。', out, 2)
-    + part('もうすぐ切れそう', '使うペースからの予測です(使うほど正確になります)。', soon, 3);
-  const find = (id) => items.find((x) => x.id === id);
-  el.querySelectorAll('[data-id]').forEach((b) => (b.onclick = () => {
-    const i = find(b.dataset.id);
-    shopDone.set(i.id, { old: i, sec: +b.dataset.sec, idx: +b.dataset.idx });
-    restock(i, { ...i, qty: i.qty + (i.buyQty || 1), boughtAt: todayStr() }).catch(() => { shopDone.delete(i.id); render(); });
-  }));
-  el.querySelectorAll('[data-more]').forEach((b) => (b.onclick = () => { const i = find(b.dataset.more); saveQty(i, { ...i, qty: i.qty + 1 }, { via: 'buy' }).catch(() => {}); }));
-  el.querySelectorAll('[data-nobuy]').forEach((b) => (b.onclick = () => {
-    const i = find(b.dataset.nobuy);
-    save({ ...i, noBuy: { t: Date.now() } }).catch(() => {}); toast(`「${i.name}」を買い物リストから外しました`, () => save(i));
-  }));
-  el.querySelectorAll('[data-unwant]').forEach((b) => (b.onclick = () => {
-    const i = find(b.dataset.unwant), { want, memo: onlyMemo, ...rest } = i;
-    // メモのためだけに作った品(一度も在庫になっていない)は、品ごと消す
-    if (onlyMemo && i.qty <= 0 && !i.lastAdd) store.remove(i.id).catch(() => {}); else save(rest).catch(() => {});
-    toast(`「${i.name}」をメモから消しました`, () => save(i));
-  }));
-  el.querySelectorAll('[data-undo]').forEach((b) => (b.onclick = () => { const m = shopDone.get(b.dataset.undo); shopDone.delete(b.dataset.undo); save(m.old).catch(() => {}); render(); }));
+  const soon = getPlan().soonOut.filter((x) => !onList(x.item) && !isNoBuy(x.item) && !isBought(x.item));
+  let html = '', c0 = null;
+  for (const r of rows) { if (r.c !== c0) { c0 = r.c; html += `<h3 class="sec">${esc(r.c || 'そのほか')}</h3>`; } html += row(r); }
+  $('#sh-t').textContent = left ? `買うもの 残り${left}つ` : rows.length ? '全部買いました' : '買うもの';
+  const ae = document.activeElement, fid = ae?.closest?.('#wlist') ? ae.closest('[data-id]')?.dataset.id : '';
+  setHtml($('#wlist'), (rows.length ? `${left && !shopEdit ? '<p class="sub">買ったら、その行を押します。家にあるものに足されます。</p>' : ''}${html}` : '<div class="empty"><p class="tt">買うものはありません</p><p>なくなった品と、少なくなった品が、ここに出ます。</p></div>')
+    + (left || shopEdit ? `<button type="button" class="b wide shopx" data-mode>${shopEdit ? '外すのを終わる' : 'リストから外す'}</button>` : '')
+    + (soon.length ? `<details class="out" id="soon"${soonOpen ? ' open' : ''}><summary>そろそろかも ${soon.length}品</summary><p class="sub">使うペースからの予想です。</p>${soon.map((x) => row({ i: x.item }, etaText(x.days))).join('')}</details>` : ''));
+  if (fid && !document.activeElement?.closest?.('#wlist')) { const r = [...$('#wlist').querySelectorAll('[data-id]')].find((x) => x.dataset.id === fid); (r?.matches('button') ? r : r?.querySelector('button'))?.focus({ preventScroll: true }); }
 }
+let soonOpen = false;
+function shopAction(b) {
+  if (b.dataset.mode !== undefined) { shopEdit = !shopEdit; return render(); }
+  const i = items.find((x) => x.id === b.closest('[data-id]')?.dataset.id); if (!i) return;
+  if (b.dataset.buy !== undefined) {
+    tapT = Date.now(); const op = restock(i, { ...i, qty: i.qty + (i.buyQty || 1), boughtAt: todayStr() });
+    bought.set(i.id, op); boughtSave(); save(op.after).catch(() => { bought.delete(i.id); boughtSave(); render(); });
+  } else if (b.dataset.undo !== undefined && lateTap()) { const op = bought.get(i.id); bought.delete(i.id); boughtSave(); undoOp(op).catch(() => {}); render(); }
+  else if (b.dataset.off !== undefined || b.dataset.stop !== undefined) { const stop = b.dataset.stop !== undefined, op = offList(i, stop); toast(stop ? `「${i.name}」は、もう買い物に出しません` : `「${i.name}」を今回だけ外しました`, () => undoOp(op)); }
+}
+// 買い物から外す(今回だけ / stop=もう買わない)。メモのためだけに作った品(一度も在庫になっていない)は品ごと消す(after が null)
+const memoOnly = (i) => !!i.memo && i.qty <= 0 && !i.lastAdd && !i.log?.length;
+function offList(i, stop) {
+  if (memoOnly(i)) { dropItem(i).catch(() => {}); return { before: i, after: null }; }
+  const r = (stop ? stopBuying : skipBuying)(i);
+  save(r).catch(() => {}); return { before: i, after: r };
+}
+const wantRec = (i) => { const { noBuy, ...rest } = i; return { ...rest, want: { t: Math.max(Date.now(), +i.lastAdd?.t || 0), by: store.mode === 'cloud' ? myName() : '' } }; };
 function addWant(name) {
-  const ex = items.find((i) => norm(i.name) === norm(name)), want = { t: Date.now(), by: store.mode === 'cloud' ? myName() : '' };
-  shopDone.delete(ex?.id);
-  if (ex) { const { noBuy, ...rest } = ex; save({ ...rest, want }).catch(() => {}); return toast(`「${ex.name}」をメモしました(いま ${ex.qty}個)`, () => save(ex)); }
+  const ex = findSame(items, name)?.item;
+  if (ex) { const after = wantRec(ex); save(after).catch(() => {}); return toast(`「${ex.name}」を買い物に入れました(${homeText(ex)})`, () => undoOp({ before: ex, after })); }
   const r = autoClassify({ name, category: '', location: '' }, items, { locs: locationOptions(items) });
-  const rec = { id: newId(), name, qty: 0, category: r.category, ...(r.sub ? { sub: r.sub } : {}), location: r.location, minQty: 0, buyQty: 1, expiry: '', source: 'manual', want, memo: true, ...(r.category || r.location ? { auto: true } : {}) };
-  save(rec).catch(() => {}); toast(`「${name}」をメモしました`, () => store.remove(rec.id));
+  const rec = wantRec({ id: newId(), name, qty: 0, category: r.category, ...(r.sub ? { sub: r.sub } : {}), location: r.location, minQty: 0, buyQty: 1, expiry: '', source: 'manual', memo: true, ...(r.category || r.location ? { auto: true } : {}) });
+  save(rec).catch(() => {}); toast(`「${name}」を買い物に入れました`, () => undoOp({ before: null, after: rec }));
 }
 
-// ---------- おしらせ(かしこい提案。端末内の統計による推定で、外部には送信しない) ----------
+// ---------- 整理する(設定の中。端末内の記録からの提案で、外部には送信しない) ----------
 const hash = (s) => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0; return (h >>> 0).toString(36); };
 const nm = (i) => `「${esc(i.name)}」`;
-// カードの一覧 {type, key, cls, title, body, ok:{label, fn}}。「あとで」済みは除く
+// カードの一覧 {type, key, title, body, ok:{label, fn}}。「あとで」済みは除く
 function aiCards() {
   const p = getPlan(), dm = dismissed(), cs = [];
-  const ex = [];
-  for (const { item: i, days, expired } of p.expiring) {
-    const est = estSrc(i.expirySrc), tag = est ? tagOf(i.expirySrc, i.expiryLevel) : '', soft = isSoft(i), lab = i.expirySrc === '前回' ? '前回の期間からの目安' : tag;
-    const when = `${expired ? `${-days}日前` : days === 0 ? '今日' : `あと${days}日`}`;
-    ex.push({ type: 'exp', soft, key: `exp:${i.id}:${i.expiry}${expired ? ':x' : ''}`, cls: soft ? '' : 'alert',
-      title: soft ? `${nm(i)}は、期限の目安を${expired ? '過ぎたかもしれません' : '迎えるかもしれません'}(${tag})` : est ? `${nm(i)}の期限の目安${expired ? 'を過ぎています' : 'が近づいています'}(${lab})` : `${nm(i)}の期限${expired ? 'が切れています' : 'が近づいています'}`,
-      body: `${soft ? 'おおよその期限' : est ? '予測の期限' : '期限'} ${dateJa(i.expiry)}(${when})・ 残り ${i.qty}個${est ? `<br><span class="sub">${esc(estNote(i.expirySrc, i.expiryLevel))}</span>` : ''}`,
-      ok: expired ? { label: '捨てた(数を0にする)', fn: () => saveQty(i, { ...noExp(i), qty: 0 }, { skip: true }) } : null, ok2: expired ? { label: 'まだ使える(期限を消す)', fn: () => save(noExp(i)) } : null, no: expired ? '明日また知らせる' : '見ました' });
-  }
-  cs.push(...ex.filter((c) => !c.soft), ...ex.filter((c) => c.soft)); // 「おおよそ」の予測は、確かな期限のあとに並べる
   for (const { item: i, cur, sug, rate } of p.parSuggestions) cs.push({ type: 'par', key: `par:${i.id}:${sug.minQty}:${sug.buyQty}`, title: `${nm(i)}の買い方を見直しませんか`,
-    body: `いま: ${cur.minQty}個以下になったら買い物リストに出す ・ 1回に${cur.buyQty}個買う<br>→ <b>${sug.minQty}個以下で出す ・ 1回に${sug.buyQty}個買う</b>にするとちょうどよさそうです。<br><span class="sub">1日に約${rate.toFixed(2)}個のペースで使っている計算です(約1週間分を切らさず、約2週間分ずつ買う目安)。</span>`,
-    ok: { label: '変更する', fn: () => save({ ...i, minQty: sug.minQty, buyQty: sug.buyQty }) } });
+    body: `いま: ${cur.minQty}個以下になったら買い物に出す ・ 1回に${cur.buyQty}個買う<br>→ <b>${sug.minQty}個以下で出す ・ 1回に${sug.buyQty}個買う</b>にするとちょうどよさそうです。<br><span class="sub">1週間に約${Math.max(1, Math.round(rate * 7))}個使っています。</span>`,
+    ok: { label: '変更する', fn: () => change(i.id, (x) => ({ ...x, minQty: sug.minQty, buyQty: sug.buyQty })) } });
   for (const g of p.duplicates) cs.push({ type: 'dup', key: `dup:${g.items.map((x) => x.id).sort().join(',')}`, title: '同じ品かもしれません',
-    body: `${g.items.map((x) => `${nm(x)}(${x.qty})`).join(' と ')}<br>→ ${nm(g.keep)} <b>${g.merged.qty}</b>個にまとめます(数量は合算、バーコード・履歴は引き継ぎ)。`,
-    ok: { label: 'まとめる', fn: async () => { await save(g.merged); for (const x of g.items) if (x !== g.keep) await store.remove(x.id); } } });
+    body: `${g.items.map((x) => `${nm(x)}(${esc(x.qty)})`).join(' と ')}<br>→ ${nm(g.keep)} <b>${g.merged.qty}</b>個にまとめます。`,
+    ok: { label: 'まとめる', fn: () => {
+      const a = g.items.map((x) => items.find((i) => i.id === x.id)).filter(Boolean), keep = a.find((x) => x.id === g.keep.id), rest = a.filter((x) => x !== keep); if (!keep || !rest.length) return [];
+      const ops = change(keep.id, () => mergeItems(keep, rest)); rest.forEach((x) => dropItem(x).catch(() => {})); // まとめて消える側も「最近消した品」に残る
+      return [...ops, ...rest.map((x) => ({ before: x, after: null }))];
+    } } });
   const fills = p.autoFill;
   if (fills.length) {
     const nc = fills.filter((x) => x.category).length, nl = fills.filter((x) => x.location).length;
     cs.push({ type: 'auto', key: `auto:${hash(fills.map((x) => x.item.id).sort().join())}`, title: `分類がまだの${fills.length}件に、自動で分類をつけます`,
-      body: `カテゴリ ${nc}件・置き場所 ${nl}件を補います(すでに入っている値は変えません)。<br>${fills.slice(0, 6).map((x) => `${nm(x.item)}→${esc([x.item.category ? '' : x.category, x.item.location ? '' : x.location].filter(Boolean).join(' / '))}`).join('<br>')}${fills.length > 6 ? `<br>ほか${fills.length - 6}件` : ''}<br><span class="sub">家族が付けた分類(類似名)があればそれを優先し、なければ品名の辞書で推定します。違っていたら在庫の編集で直してください(「自動」の印が付きます)。</span>`,
-      ok: { label: `${fills.length}件に適用`, fn: () => Promise.all(fills.map((x) => save({ ...x.item, category: x.item.category || x.category, location: x.item.location || x.location, ...(x.sub && !x.item.sub ? { sub: x.sub } : {}), auto: true }))) } });
+      body: `分類 ${nc}件・置き場所 ${nl}件を入れます(もう入っているものは変えません)。<br>${fills.slice(0, 6).map((x) => `${nm(x.item)}→${esc([x.item.category ? '' : x.category, x.item.location ? '' : x.location].filter(Boolean).join(' / '))}`).join('<br>')}${fills.length > 6 ? `<br>ほか${fills.length - 6}件` : ''}`,
+      ok: { label: `${fills.length}件に適用`, fn: () => fills.flatMap((f) => change(f.item.id, (x) => ({ ...x, category: x.category || f.category, location: x.location || f.location, ...(f.sub && !x.sub ? { sub: f.sub } : {}), auto: true }))) } });
   }
   for (const { item: i, idleDays, days } of p.overstock) cs.push({ type: 'over', key: `over:${i.id}`, title: `${nm(i)}は十分あります`,
-    body: `${idleDays}日間動きがなく、${i.qty}個あります${days === null ? '' : `(いまのペースで${days > 365 ? '1年以上' : `約${Math.round(days)}日`}分)`}。しばらく買わなくて大丈夫そうです。`, ok: null, no: '見ました' });
+    body: `${idleDays}日間動きがなく、${esc(i.qty)}個あります${days === null ? '' : `(いまのペースで${days > 365 ? '1年以上' : `約${Math.round(days)}日`}分)`}。しばらく買わなくて大丈夫そうです。`, ok: null, no: '見ました' });
   return cs.filter((c) => !dm[c.key]);
 }
 
-const GROUPS = [['exp', '期限が近い・切れている'], ['par', '買い方の見直し'], ['dup', '同じ品かもしれないもの'], ['auto', '分類をまとめてつける'], ['over', '十分ありそうなもの']];
-const gOpen = new Set(['exp']), gAll = new Set(); // 開いている種類 / 全件表示にした種類
+const GROUPS = [['par', '買い方の見直し'], ['dup', '同じ品かもしれないもの'], ['auto', '分類をまとめてつける'], ['over', '十分ありそうなもの']];
+const gOpen = new Set(['dup']), gAll = new Set(); // 開いている種類 / 全件表示にした種類
 const GMAX = 5;
 function renderAi(v) {
-  const cs = aiCards(), L = getPlan().learning;
-  const hint = L.ready ? `${L.ready}品の使うペースを学習済みです。` : L.tracking ? `使うペースを学習中です。早い品で、あと約${L.etaDays}日で最初の予測が出ます。` : `まだ学習中です。数量を−や「買った」で記録していくと、${MIN_SPAN_DAYS}日・${MIN_EVENTS}回ほどで予測が始まります。`;
+  const cs = aiCards();
   const idx = new Map(cs.map((c, n) => [c, n]));
   const card = (c) => `<div class="card sg ${c.cls || ''}"><div class="nm">${c.title}</div><div class="sub sgb">${c.body}</div>
-      <div class="row"><button class="b grow" data-no="${idx.get(c)}">${c.no || 'あとで'}</button>${c.ok2 ? `<button class="b grow" data-ok2="${idx.get(c)}">${c.ok2.label}</button>` : ''}${c.ok ? `<button class="b p grow" data-ok="${idx.get(c)}">${c.ok.label}</button>` : ''}</div></div>`;
+      <div class="row"><button class="b grow" data-no="${idx.get(c)}">${c.no || 'あとで'}</button>${c.ok ? `<button class="b p grow" data-ok="${idx.get(c)}">${c.ok.label}</button>` : ''}</div></div>`;
   const group = ([t, title]) => {
     const g = cs.filter((c) => c.type === t); if (!g.length) return '';
     const shown = gAll.has(t) ? g : g.slice(0, GMAX);
@@ -691,27 +614,44 @@ function renderAi(v) {
       <div class="gact">${t === 'par' ? `<button class="b p" data-bulk-ok="${t}">${g.length}件まとめて変更</button>` : ''}<button class="b" data-bulk-no="${t}">${t === 'over' ? 'まとめて 見ました' : 'まとめて あとで'}</button></div>
       ${shown.map(card).join('')}${g.length > GMAX && !gAll.has(t) ? `<div class="gact"><button class="b" data-more="${t}">もっと見る(あと${g.length - GMAX}件)</button></div>` : ''}</details>`;
   };
-  v.innerHTML = `<h2>おしらせ</h2><p class="sub">端末の中だけで計算した統計的な推定です(外部には送信しません)。使うほど正確になりますが、記録が少ないうちは外れます。${hint}</p>` +
-    (cs.length ? GROUPS.map(group).join('') : `<div class="empty">いまのところ、おしらせはありません</div>`);
-  // 反映後に「元に戻す」: 反映で変わった品目だけ、反映前の内容に保存し直す(その間の他の人の変更は巻き込まない)
-  const run = (f) => async () => {
-    const snap = new Map(items.map((i) => [i.id, JSON.stringify(i)]));
-    try {
-      await f(); await new Promise((r) => setTimeout(r, 60));
-      const back = [...snap].filter(([id, j]) => { const c = items.find((x) => x.id === id); return !c || JSON.stringify(c) !== j; }).map(([, j]) => JSON.parse(j));
-      toast('反映しました', back.length ? async () => { for (const o of back) await save(o); } : null);
-    } catch {}
-    render();
-  };
+  const ne = expTargets().length;
+  v.innerHTML = `${subHead('整理する', 'family')}<div class="card"><h3>期限を入れる</h3><p class="sub" id="xrn" role="status">${ne ? `期限を入れていない品: ${ne}品` : '期限を入れていない品はありません'}</p>
+  <div class="two"><button type="button" class="b" id="xr-go" ${ne ? '' : 'disabled'}>1品ずつ入れる</button><button type="button" class="b" id="xr-bulk" ${ne ? '' : 'disabled'}>予測でまとめて</button></div></div>`
+    + (cs.length ? GROUPS.map(group).join('') : '<div class="empty">ほかに整理するものはありません</div>');
+  $('#xr-go').onclick = () => expiryRound(); $('#xr-bulk').onclick = () => bulkExpiry();
+  // f は取り消し用の記録を返す。「元に戻す」は、その操作だけを取り消す
+  const run = (f) => () => { const ops = f(); toast('直しました', ops.length ? () => undoAll(ops) : null); render(); };
   const of = (t) => cs.filter((c) => c.type === t);
   v.querySelectorAll('details.grp').forEach((d) => (d.ontoggle = () => (d.open ? gOpen.add(d.dataset.g) : gOpen.delete(d.dataset.g))));
   v.querySelectorAll('[data-more]').forEach((b) => (b.onclick = () => { gAll.add(b.dataset.more); render(); }));
   v.querySelectorAll('[data-bulk-no]').forEach((b) => (b.onclick = () => { const ks = of(b.dataset.bulkNo).map((c) => c.key); ks.forEach(dismiss); toast(`${ks.length}件を${b.dataset.bulkNo === 'over' ? '見ました' : 'あとで'}にしました`, () => undismiss(ks).then(render)); render(); }));
-  v.querySelectorAll('[data-bulk-ok]').forEach((b) => (b.onclick = run(async () => { for (const c of of(b.dataset.bulkOk)) await c.ok.fn(); })));
+  v.querySelectorAll('[data-bulk-ok]').forEach((b) => (b.onclick = run(() => of(b.dataset.bulkOk).flatMap((c) => c.ok.fn()))));
   v.querySelectorAll('[data-no]').forEach((b) => (b.onclick = () => { dismiss(cs[b.dataset.no].key); render(); }));
   v.querySelectorAll('[data-ok]').forEach((b) => (b.onclick = run(cs[b.dataset.ok].ok.fn)));
-  v.querySelectorAll('[data-ok2]').forEach((b) => (b.onclick = run(cs[b.dataset.ok2].ok2.fn)));
 }
+// ---------- 最近消した品(端末ごと hs-trash。家ごとに30件) ----------
+const TKEY = 'hs-trash';
+const trashLoad = () => { try { const a = JSON.parse(localStorage.getItem(TKEY)); return Array.isArray(a) ? a.filter((e) => e?.item?.id && e.item.name) : []; } catch { return []; } };
+const trashSave = (a) => { try { localStorage.setItem(TKEY, JSON.stringify(a)); } catch {} };
+const trashMine = () => trashLoad().filter((e) => e.hid === curHid);
+const trashDrop = (id) => trashSave(trashLoad().filter((e) => !(e.hid === curHid && e.item.id === id)));
+// 品を消すときは、必ずここを通す(最近消した品に入れてから消す)
+function dropItem(it) { trashSave(trashAdd(trashLoad(), curHid, it)); return send(it.id, null, () => store.remove(it.id), '消せませんでした'); }
+function removeItem(it) {
+  dropItem(it).catch(() => {});
+  toast(`「${it.name}」を消しました`, () => restoreItem(it));
+}
+// 戻す。同じ品がもうあれば、上書きしない(false を返す)。保存の完了は待たない(圏外でも記録が残らないように)。失敗したら記録を戻す
+function restoreItem(it) {
+  trashDrop(it.id); if (items.some((x) => x.id === it.id)) return false;
+  const hid = curHid; save(it).catch(() => trashSave(trashAdd(trashLoad(), hid, it))); return true;
+}
+function renderTrash(v) {
+  const a = trashMine();
+  v.innerHTML = `${subHead('最近消した品', 'family')}<p class="sub">この端末で消した品を、新しい順に30品まで残しています。</p>` + (a.length ? a.map((e) => `<div class="li" data-id="${esc(e.item.id)}"><span class="grow nm">${esc(e.item.name)}<small>${agoJa(e.t)}に消しました</small></span><button type="button" class="b" aria-label="${esc(e.item.name)}を戻す">戻す</button></div>`).join('') : '<div class="empty"><p class="tt">消した品はありません</p></div>');
+  v.querySelectorAll('.li button').forEach((b) => (b.onclick = () => { const e = trashMine().find((x) => x.item.id === b.closest('.li').dataset.id); if (!e) return; toast(restoreItem(e.item) ? `「${e.item.name}」を戻しました` : `「${e.item.name}」は、もう家にあるものに入っています`); render(); }));
+}
+
 
 // 書き出し(いま持っているデータをそのまま)
 const download = (name, text, type) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1e4); };
@@ -726,24 +666,29 @@ function exportData(kind) {
 }
 
 function renderFamily(v) {
-  const h = state.household, cloud = store.mode === 'cloud';
+  const h = state.household, cloud = store.mode === 'cloud', nt = trashMine().length, na = aiCards().length;
   const link = `${location.origin}${location.pathname}?join=${h.id}`;
-  v.innerHTML = `<h2 class="vh">家族と設定</h2><div class="card"><h3>${esc(h.name)}</h3>${cloud ? `<p class="sub">家族に下のリンクを送ってください。開いてログインすると、参加の画面にコードが自動で入ります。</p><div class="code" id="code">${esc(h.id)}</div>
-    <div class="row" style="flex-wrap:wrap"><button class="b p" id="sh" style="flex:1 1 45%;white-space:normal">家族にリンクを送る</button><button class="b" id="cl" style="flex:1 1 45%;white-space:normal">リンクをコピー</button><button class="b" id="cp" style="flex:1 1 45%;white-space:normal">コードだけコピー</button></div>` : `<p class="sub">いまは、この携帯だけで使っています(家族とは共有されません)。家族で共有するには js/config.js に Firebase の設定が必要です(README参照)。</p>`}</div>
+  const nav = (to, t, s) => `<button type="button" class="li" data-go="${to}"><span class="grow nm">${t}<small>${s}</small></span><span aria-hidden="true">›</span></button>`;
+  v.innerHTML = `${subHead('設定', 'stock')}<p class="sub">${esc(whoText())}${pendI || pendL ? '(まだ家族に届いていない変更があります)' : ''}</p>
+  <div class="card"><h3>家族 ${cloud ? esc(h.name) : ''}</h3>${cloud ? `<p class="sub">家族に下のリンクを送ってください。開いてログインすると、参加の画面にコードが自動で入ります。</p><div class="code" id="code">${esc(h.id)}</div>
+    <button class="b p wide" id="sh">家族にリンクを送る</button><div class="two"><button class="b" id="cl">リンクをコピー</button><button class="b" id="cp">コードだけコピー</button></div>` : '<p class="sub">いまは、この端末だけで使っています。家族とは共有されません。</p>'}</div>
   ${cloud ? `<details class="card" id="jo"${JOIN && JOIN !== h.id ? ' open' : ''}><summary>別の家族に参加する</summary><p class="sub">家族から誘われたのに、別の家を作ってしまったときに使います。参加すると表示がその家の在庫に切り替わります。いまの家の在庫は移りません。</p>
   <label for="jc2">家族コード</label><input id="jc2" placeholder="10文字のコード" autocapitalize="characters" autocomplete="off" enterkeyhint="go" value="${esc(JOIN && JOIN !== h.id ? JOIN : '')}"><button class="b p wide" id="jn2" style="margin-top:8px">参加する</button></details>` : ''}
-  <div class="card" id="dpw"><h3>重複の注意</h3><p class="sub">同じ品を、家族がそれぞれ登録して数がずれるのを防ぎます。登録済みの品に数量を足すとき、「3日前に◯◯さんが追加しています」と知らせます。この設定はこの端末だけのものです。</p>
-  <label class="swl"><input type="checkbox" id="dw-on" ${dupOn() ? 'checked' : ''}><span>最近の追加を知らせる</span></label>
+  ${nav('trash', '最近消した品', nt ? `${nt}品。まちがえて消した品を戻せます` : 'まちがえて消した品を戻せます')}${nav('ai', '整理する', na ? `${na}件。同じ品をまとめる、期限をまとめて入れる など` : '同じ品をまとめる、期限をまとめて入れる など')}${nav('plan', '間取り', '部屋の絵から、しまった場所を探せます')}
+  <h3 class="sec">細かい設定</h3>
+  <details class="card" id="scw"><summary>バーコードの読み取り</summary><label class="swl"><span class="grow">読んだら、すぐ追加する<br><span class="sub">切ると、読むたびに確認の画面を出します</span></span><input type="checkbox" id="sa-sw" role="switch" ${scanAuto() ? 'checked' : ''}></label>
+  <label class="swl"><span class="grow">家族が最近入れた品は、追加する前に確認する</span><input type="checkbox" id="sa-dup" ${scanDup() ? 'checked' : ''}></label></details>
+  <details class="card" id="dpw"><summary>二重に入れたときの注意</summary><p class="sub">同じ品を、家族がそれぞれ入れて数がずれるのを防ぎます。入れるときに「3日前に◯◯さんが追加しています」と知らせます。${cloud ? '' : 'いまは1人で使っているので、注意は出ません。'}</p>
+  <label class="swl"><span class="grow">最近の追加を知らせる</span><input type="checkbox" id="dw-on" ${dupOn() ? 'checked' : ''}></label>
   <fieldset class="rds" id="dw-days"><legend>知らせる期間</legend>${DUP_DAYS.map((n) => `<label class="rdo"><input type="radio" name="dwd" value="${n}" ${dupDays() === n ? 'checked' : ''}><span class="rdt"><b>${n}日以内</b></span></label>`).join('')}</fieldset>
-  <label for="dw-nick">家族の中での呼び名(任意)</label><input id="dw-nick" maxlength="20" autocomplete="off" enterkeyhint="done" value="${esc(lsGet('hs-nick') || '')}" placeholder="空なら「${esc(shortName(state.user?.name) || '家族')}」と表示"><p class="sub">家族に「◯◯さんが追加」と表示される名前です。${cloud ? '' : 'いまは1人で使っているので、注意は出ません(家族で共有すると出ます)。'}</p></div>
-  <div class="card"><h3>データの書き出し</h3><p class="sub">いまの在庫(${items.length}件)を、表計算ソフトなどで開けるファイルに保存します。</p><div class="row"><button class="b grow" id="ex-csv">CSV</button><button class="b grow" id="ex-json">JSON</button></div></div>
-  <details class="card" id="xp"><summary>期限の予測の設定</summary><label class="swl"><input type="checkbox" id="ae" ${autoExp() ? 'checked' : ''}><span>期限が書いていないとき、予測で自動入力する</span></label>
-  <fieldset class="rds" id="xst"><legend>予測のきびしさ</legend>${STRICT.map(([k, t, d]) => `<label class="rdo"><input type="radio" name="xst" value="${k}" ${strictLv() === k ? 'checked' : ''}><span class="rdt"><b>${t}</b><span class="rdd">${d}</span><span class="rdd">入る量: <b>${HOWMANY[k]}</b>${COVER[k] ? `(${COVER[k]})` : ''}</span></span></label>`).join('')}</fieldset>
-  <p class="sub">予測は標準的な期間にもとづく目安です。パッケージの表示と同じとは限らず、「おおよそ」「目安」は特に外れやすい予測です。パッケージの表示があれば必ずそちらを使ってください。この設定はこの端末だけのものです。「予測で入れる」ボタンは、この設定に関わらず、いちばんゆるい段階まで試します。</p>
-  <button type="button" class="b wide" id="xbulk">期限が未設定の品に、まとめて予測を入れる</button>
-  <h4 class="xh">予測の的中率</h4><div id="xs" role="status"></div><p class="sub">予測・前回の期限を、実際の日付に直した品と、「合っていた」を押した品の結果です(この端末だけの記録)。段階ごとに分けて数えます。目安を確かめるための記録で、精度を保証するものではありません。「長すぎ」は、予測が実際より長かった誤りです。</p><button class="b" id="xs-reset">記録をリセット</button></details>
-  <details class="card"><summary>アプリの版と更新</summary><p class="sub">いまの版: <b>${APP_VERSION}</b>。更新されないときは、下のボタンで、この端末に覚えさせた古い版を消して、最新を取り直します(在庫のデータは消えません)。</p><button class="b" id="upd-now">最新版に更新する</button></details>
-  <details class="card"><summary>レシートの修正の学習</summary><p class="sub">レシートの読み間違いを直すと、この端末が覚えて、次から自動で直します(この端末の中だけに保存されます)。覚えた数: <span id="fxn">${fixLoad().length}</span>件</p><button class="b" id="fx-reset" ${fixLoad().length ? '' : 'disabled'}>修正の学習をリセット</button></details>
+  <label for="dw-nick">家族の中での呼び名</label><input id="dw-nick" maxlength="20" autocomplete="off" enterkeyhint="done" value="${esc(lsGet('hs-nick') || '')}" placeholder="空なら「${esc(shortName(state.user?.name) || '家族')}」"><p class="sub">家族に「◯◯さんが追加」と表示される名前です。</p></details>
+  <details class="card" id="xp"><summary>期限の予測</summary><label class="swl"><span class="grow">期限を入れなかった品に、予測の期限を入れる</span><input type="checkbox" id="ae" ${autoExp() ? 'checked' : ''}></label>
+  <fieldset class="rds" id="xst"><legend>予測のきびしさ</legend>${STRICT.map(([k, t, d]) => `<label class="rdo"><input type="radio" name="xst" value="${k}" ${strictLv() === k ? 'checked' : ''}><span class="rdt"><b>${t}</b><span class="rdd">${d}</span><span class="rdd">入る量: <b>${HOWMANY[k]}</b></span></span></label>`).join('')}</fieldset>
+  <p class="sub">予測は、ふつうはこのくらい持つという目安です。箱に書いてある期限があれば、必ずそちらを使ってください。予測の期限は「早めに使うもの」には出しません。</p>
+  <h4 class="xh">予測の当たり具合</h4><div id="xs" role="status"></div><p class="sub">予測した期限を、実際の期限に直した結果です。「長すぎ」は、予測が実際より長かった回数です。</p><button class="b" id="xs-reset">記録を消す</button></details>
+  <details class="card"><summary>データの書き出し</summary><p class="sub">いまの在庫(${items.length}件)を、表計算ソフトなどで開けるファイルに保存します。</p><div class="two"><button class="b" id="ex-csv">CSV</button><button class="b" id="ex-json">JSON</button></div></details>
+  <details class="card"><summary>アプリの更新</summary><p class="sub">いまの版: <b>${APP_VERSION}</b>。新しくならないときは、下のボタンで取り直します(在庫は消えません)。</p><button class="b" id="upd-now">最新版に更新する</button></details>
+  <details class="card"><summary>レシートの直し方の記憶</summary><p class="sub">レシートの読み間違いを直すと、この端末が覚えて、次から自動で直します。覚えた数: <span id="fxn">${fixLoad().length}</span>件</p><button class="b" id="fx-reset" ${fixLoad().length ? '' : 'disabled'}>覚えたことを消す</button></details>
   ${config.yahooRelayUrl ? '<p class="sub">商品名の検索: <a href="https://developer.yahoo.co.jp/sitemap/" target="_blank" rel="noopener">Web Services by Yahoo! JAPAN</a></p>' : ''}
   ${cloud ? '<div class="danger"><button class="b" id="out">ログアウト</button></div>' : ''}`;
   const copy = (t, m) => (navigator.clipboard?.writeText(t) ?? Promise.reject()).then(() => toast(m), () => toast('コピーできませんでした。コードを長押しして選んでください'));
@@ -758,38 +703,38 @@ function renderFamily(v) {
   $('#cl')?.addEventListener('click', () => copy(link, 'リンクをコピーしました'));
   $('#sh')?.addEventListener('click', () => (navigator.share ? navigator.share({ title: 'うちの在庫', text: `「うちの在庫」に参加してください。開いてログインすると家族コード(${h.id})が入ります。`, url: link }).catch(() => {}) : copy(link, 'リンクをコピーしました。LINEなどに貼ってください')));
   $('#upd-now').onclick = () => { $('#upd-now').disabled = true; $('#upd-now').textContent = '更新中…'; forceUpdate(); };
-  $('#fx-reset').onclick = () => { const was = fixLoad(); fixSave([]); $('#fxn').textContent = '0'; $('#fx-reset').disabled = true; toast('修正の学習をリセットしました', () => { fixSave(was); renderFamily(v); }); };
+  $('#fx-reset').onclick = () => { const was = fixLoad(); fixSave([]); $('#fxn').textContent = '0'; $('#fx-reset').disabled = true; toast('覚えたことを消しました', () => { fixSave(was); renderFamily(v); }); };
   const xsPaint = () => {
     const x = xsLoad(), by = x.by || {}, pc = (b) => Math.round((b.hit / b.n) * 100);
     const li = (name, b) => (b.n >= 5 ? `<li><b>${name}: ${b.n}件中${b.hit}件(${pc(b)}%)</b> ・ 長すぎ ${b.long}件</li>` : `<li>${name}: ${b.n ? `まだ少なすぎます(あと${5 - b.n}件)` : 'まだ記録がありません'}</li>`);
     const sum = XL.reduce((a, [k]) => ({ n: a.n + (by[k]?.n || 0), hit: a.hit + (by[k]?.hit || 0), long: a.long + (by[k]?.long || 0) }), { n: 0, hit: 0, long: 0 });
     const rest = { n: x.n - sum.n, hit: x.hit - sum.hit, long: x.long - sum.long }; // 段階を分ける前の記録
-    $('#xs').innerHTML = x.n ? `<ul class="xsl">${XL.map(([k, name]) => li(name, by[k] || { n: 0, hit: 0, long: 0 })).join('')}${rest.n > 0 ? li('以前の記録(段階なし)', rest) : ''}</ul>` : `<p>まだデータがたまっていません(段階ごとに、あと5件ずつ)</p>`;
+    $('#xs').innerHTML = x.n ? `<ul class="xsl">${XL.map(([k, name]) => li(name, by[k] || { n: 0, hit: 0, long: 0 })).join('')}${rest.n > 0 ? li('以前の記録(段階なし)', rest) : ''}</ul>` : `<p>まだデータがたまっていません</p>`;
     $('#xs-reset').disabled = !x.n;
   };
   xsPaint();
-  $('#dw-on').onchange = (e) => { lsSet('hs-dupwarn', e.target.checked ? '1' : '0'); toast(e.target.checked ? '重複の注意をオンにしました' : '重複の注意をオフにしました'); };
+  $('#dw-on').onchange = (e) => { lsSet('hs-dupwarn', e.target.checked ? '1' : '0'); toast(e.target.checked ? '注意をオンにしました' : '注意をオフにしました'); };
   $('#dw-days').onchange = (e) => { if (!DUP_DAYS.includes(+e.target.value)) return; lsSet('hs-dupdays', e.target.value); toast(`${e.target.value}日以内の追加を知らせます`); };
   $('#dw-nick').onchange = (e) => { const t = e.target.value.trim().slice(0, 20); e.target.value = t; try { t ? localStorage.setItem('hs-nick', t) : localStorage.removeItem('hs-nick'); } catch {} toast(t ? `呼び名を「${t}」にしました` : '呼び名をもとに戻しました'); };
   $('#ae').onchange = (e) => { lsSet('hs-autoexp', e.target.checked ? '1' : '0'); toast(e.target.checked ? '予測の自動入力をオンにしました' : '予測の自動入力をオフにしました'); };
   $('#xst').onchange = (e) => { if (!LEVELS.includes(e.target.value)) return; lsSet('hs-expstrict', e.target.value); toast(`予測のきびしさを「${STRICT.find((r) => r[0] === e.target.value)[1]}」にしました`); };
-  $('#xbulk').onclick = () => bulkExpiry({});
-  $('#xs-reset').onclick = () => { const was = xsLoad(); xsSave({ n: 0, hit: 0, long: 0 }); xsPaint(); toast('的中率の記録をリセットしました', () => { xsSave(was); xsPaint(); }); };
+  $('#sa-sw').onchange = (e) => { lsSet('hs-scanauto', e.target.checked ? '1' : '0'); toast(e.target.checked ? '読んだら、すぐ追加します' : '読むたびに、確認の画面を出します'); };
+  $('#sa-dup').onchange = (e) => { lsSet('hs-scandup', e.target.checked ? '1' : '0'); toast(e.target.checked ? '家族が最近入れた品は、確認します' : '確認しないで追加します'); };
+  $('#xs-reset').onclick = () => { const was = xsLoad(); xsSave({ n: 0, hit: 0, long: 0 }); xsPaint(); toast('記録を消しました', () => { xsSave(was); xsPaint(); }); };
   $('#ex-csv').onclick = () => exportData('csv'); $('#ex-json').onclick = () => exportData('json');
 }
 
 function renderImport(v) {
-  v.innerHTML = `<h2 class="vh">まとめて追加</h2>${acb()}
-  <div class="card"><button class="b p wide big1" id="bc">▥ バーコードで追加</button><p class="sub">読むだけで追加。登録済みの品は数が増えます。</p></div>
-  <div class="card"><h3>レシートを撮って追加</h3>
-  <div class="row"><label class="b p filebtn grow">カメラで撮る<input type="file" id="rcc" accept="image/*" capture="environment" class="vh"></label><label class="b filebtn grow">アルバムから選ぶ<input type="file" id="rc" accept="image/*" multiple class="vh"></label></div><div id="rcs"></div>
-  <div class="sub" id="mdl"></div><details class="other"><summary>うまく撮るコツ</summary><ul class="tips"><li>明るい場所で撮る</li><li>レシートを平らにして、真上から撮る</li><li>自分の影が入らないようにする</li></ul><p class="sub">端末の中で文字を読み取ります(画像は送信されません)。読み間違いは、写真を見ながら直してから登録します。</p></details></div>
-  <div class="card"><h3>期限を入れる</h3><p class="sub" id="xrn" role="status"></p>
-  <div class="row" style="flex-wrap:wrap"><button class="b p grow wrapb" id="xr-go" style="flex:1 1 45%">1品ずつ入れる</button><button class="b grow wrapb" id="xr-bulk" style="flex:1 1 45%">予測でまとめて</button><button class="b grow wrapb" id="xf-go" style="flex:1 1 100%">📷 期限を撮って追加</button></div></div>
-  ${gmailAvailable ? `<div class="card"><h3>Gmailの注文メールから追加</h3><p class="sub">Amazon・楽天の注文確認メールを読み取ります(読み取り専用)。</p>
+  v.innerHTML = `${subHead('ほかの入れ方', 'stock')}
+  <div class="card"><h3>レシートを撮る</h3>
+  <div class="two"><label class="b p filebtn">カメラで撮る<input type="file" id="rcc" accept="image/*" capture="environment" class="vh"></label><label class="b filebtn">アルバムから選ぶ<input type="file" id="rc" accept="image/*" multiple class="vh"></label></div><div id="rcs"></div>
+  <div class="sub" id="mdl"></div><details class="other"><summary>うまく撮るコツ</summary><ul class="tips"><li>明るい場所で撮る</li><li>レシートを平らにして、真上から撮る</li><li>自分の影が入らないようにする</li></ul><p class="sub">この端末の中で文字を読み取ります(写真はどこにも送りません)。読み間違いは、写真を見ながら直してから入れます。</p></details></div>
+  ${gmailAvailable ? `<div class="card"><h3>Gmailの注文メールから</h3><p class="sub">Amazon・楽天の注文確認メールを読み取ります(読むだけです)。</p>
   <div class="grid2"><select id="gk" aria-label="お店"><option value="amazon">Amazon</option><option value="rakuten">楽天市場</option></select><select id="gm" aria-label="期間"><option value="1">過去1か月</option><option value="3" selected>過去3か月</option><option value="12">過去1年</option></select></div>
   <button class="b p" id="gb" style="margin-top:8px">読み取る</button><div class="sub" id="gs" role="status"></div></div>` : ''}
-  <details class="card" id="pst"><summary>注文メールの文章を貼って追加</summary><p class="sub">注文履歴ページや購入メールの本文をそのまま貼り付けます。</p><textarea id="tx" rows="4" aria-label="貼り付ける文章"></textarea><button class="b" id="tb" style="margin-top:8px">読み取る</button></details>`;
+  <details class="card" id="pst"><summary>注文メールの文章を貼る</summary><p class="sub">注文履歴のページや、購入メールの本文をそのまま貼り付けます。</p><textarea id="tx" rows="4" aria-label="貼り付ける文章"></textarea><button class="b" id="tb" style="margin-top:8px">読み取る</button></details>
+  <div class="card"><h3>期限を撮って追加</h3><p class="sub">先に期限の印字を撮って、そのあとで品を選びます。</p><button class="b wide" id="xf-go">期限を撮る</button></div>
+  <details class="card" id="ctxd"${ctxEmpty() ? '' : ' open'}><summary>同じ場所にまとめて入れる</summary><p class="sub">選んでおくと、これから入れる品がその場所・分類に入ります。</p>${acb()}</details>`;
   const mdl = $('#mdl');
   if (!ocrReady()) {
     mdl.innerHTML = '初回だけ、読み取り用のデータ(約34MB)をダウンロードします。Wi-Fiでの利用をおすすめします。<br><button type="button" class="b" id="mdlb">いま準備する</button>';
@@ -800,12 +745,7 @@ function renderImport(v) {
       else mdl.textContent = '準備できませんでした。そのまま撮影しても、別の方式で読み取れます。';
     };
   }
-  $('#bc').onclick = barcodeAdd;
-  const xrPaint = () => { const n = expTargets(ctxFilter()).length, el = $('#xrn'); if (!el) return; el.textContent = n ? `期限が未設定の品: ${n}品${ctxEmpty() ? '' : `(追加先: ${ctxLabel()})`}` : `期限が未設定の品はありません${ctxEmpty() ? '' : `(追加先: ${ctxLabel()})`}`; $('#xr-go').disabled = $('#xr-bulk').disabled = !n; };
-  xrPaint(); ctxHook = xrPaint; // 追加先を変えたら、対象の数も変わる
-  $('#xf-go').onclick = shotAdd;
-  $('#xr-go').onclick = () => expiryRound({ ...ctxFilter(), label: ctxLabel() });
-  $('#xr-bulk').onclick = () => bulkExpiry({ ...ctxFilter(), label: ctxLabel() });
+  ctxHook = null; $('#xf-go').onclick = shotAdd;
   const pick = (e) => { const fs = [...e.target.files]; e.target.value = ''; return startPhotos(fs, $('#rcs')); };
   $('#rc').onchange = pick; $('#rcc').onchange = pick;
   $('#tb').onclick = () => { const t = $('#tx').value; import('./parse.js').then((m) => { const r = [...m.parseOrderMail(t, { source: 'paste', key: 'p' + Date.now() })]; if (r.length) startReview(r, t); else { resetReview(); addReceipt(parseReceipt(t).map((x) => ({ ...x, source: 'paste' })), parseReceiptMeta(t)); openReview(t); } }); };
@@ -951,7 +891,7 @@ const autoDraft = (c) => {
 // draft が出来上がっていれば確認画面を開く(レシートは startPhotos/addReceipt で作成済み)
 function openReview(raw) {
   for (const c of draft) autoDraft(c);
-  if (!draft.length) { toast('品目を見つけられませんでした'); if (raw) editDialog(null, raw); return; }
+  if (!draft.length) { toast('品目を見つけられませんでした'); if (raw) nameDialog('', raw); return; }
   reviewDialog(); autoExpDraft();
 }
 
@@ -1007,7 +947,7 @@ function openViewer(url, label = 'レシートの写真') {
   v.showModal();
 }
 
-// 取り込み確認の1行の、場所・分類(手で選んだ値 c.uc/c.us/c.ul > 追加先 > 自動)。出どころ src: hand|ctx|auto
+// 取り込み確認の1行の、場所・分類(手で選んだ値 c.uc/c.us/c.ul > 指定 > 自動)。出どころ src: hand|ctx|auto
 const rvOpen = new WeakSet(); // 「置き場所・小分類」を開いている行(再描画しても開いたまま)
 const withCur = (list, v) => (!v || list.includes(v) ? list : [...list, v]);
 const selOpts = (arr, v) => `<option value="">未設定</option>${arr.map((x) => `<option ${x === v ? 'selected' : ''}>${esc(x)}</option>`).join('')}`;
@@ -1027,7 +967,7 @@ function rowEff(c) {
   const location = c.ul ? c.location || '' : loc0 || r.location, locSrc = c.ul ? 'hand' : loc0 ? 'ctx' : location ? 'auto' : '';
   return { category: cat, sub, location, catSrc, subSrc, locSrc, auto: !!((catSrc === 'auto' && cat) || (locSrc === 'auto' && location)) };
 }
-const rcText = (e) => `<span>場所・小分類:</span> <b>${e.location ? `${locInfoP(e.location).icon} ${esc(e.location)}` : '置き場所なし'}</b>${e.locSrc === 'ctx' ? '(追加先)' : e.locSrc === 'auto' ? '(自動)' : ''} ・ <b>${e.sub ? esc(e.sub) : '小分類なし'}</b>`;
+const rcText = (e) => `<span>場所・分類:</span> <b>${e.location ? `${locInfoP(e.location).icon} ${esc(e.location)}` : '置き場所なし'}</b>${e.locSrc === 'ctx' ? '(指定)' : e.locSrc === 'auto' ? '(自動)' : ''} ・ <b>${e.sub ? esc(e.sub) : '細かい分類なし'}</b>`;
 
 // 取り込み確認の行の期限(c.expiry/expiryKind/expirySrc/expiryFrom。c.ue=手で触った)。折りたたみの中に置く
 const expSum = (c) => ` ・ <b>${c.expiry ? `期限 ${c.expirySrc === '予測' ? `${tagOf('予測', c.expiryLevel)} ` : ''}${dateJa(c.expiry)}` : '期限なし'}</b>`;
@@ -1044,7 +984,7 @@ async function autoExpDraft(only) {
   if (gen !== reviewGen) return;
   for (const n of only === undefined ? draft.keys() : [only]) {
     const c = draft[n]; if (!c || c.ue || c.gap || !String(c.name || '').trim() || (c.expirySrc && c.expirySrc !== '予測')) continue;
-    const ex = items.find((i) => norm(i.name) === norm(c.name));
+    const ex = findSame(items, c.name)?.item;
     const e = rowEff(c), base = /^\d{4}-\d{2}-\d{2}$/.test(c.boughtAt || '') ? c.boughtAt : todayStr();
     let r = null; if (!(ex && ex.expiry && ex.qty > 0)) r = autoPred(predictNow({ name: c.name, category: e.category, sub: e.sub, location: e.location, boughtAt: base }));
     if (r) Object.assign(c, { expiry: r.date, expiryKind: r.kind, expirySrc: '予測', expiryLevel: r.level, expiryFrom: base, expNote: `${r.basis}・買ってから約${r.days}日` });
@@ -1070,10 +1010,10 @@ function reviewDialog() {
   const row = (c, n) => {
     const e = rowEff(c), lo = locationOptions(items);
     return `<div class="card rv" data-row="${n}"><div class="fl" data-fl="${n}"></div><div class="dupr" data-dn="${n}" hidden></div><div class="row"><input type="checkbox" data-on="${n}" ${c.on ? 'checked' : ''} aria-label="登録する"><input class="grow" data-nm="${n}" list="rv-names" autocomplete="off" autocorrect="off" enterkeyhint="next" value="${esc(c.name)}" aria-label="品名"><button class="b d" data-rm="${n}" aria-label="この行を削除">✕</button></div>
-    <div class="rv2"><div><label>カテゴリ</label><select data-ct="${n}">${selOpts(withCur(categoryOptions(items), e.category), e.category)}</select></div>
+    <div class="rv2"><div><label>分類</label><select data-ct="${n}">${selOpts(withCur(categoryOptions(items), e.category), e.category)}</select></div>
     <div><label>数量</label><input data-q="${n}" type="number" inputmode="numeric" min="1" value="${c.qty}"></div><div><label>金額(円)</label><input data-pr="${n}" type="number" inputmode="numeric" enterkeyhint="next" min="0" value="${c.price || ''}"></div></div>
-    <details class="rvc" data-rc="${n}" ${rvOpen.has(c) ? 'open' : ''}><summary data-rcs="${n}">${rcText(e)}${expSum(c)}</summary><div class="grid2"><div><label>小分類</label><select data-sb="${n}">${selOpts(withCur(subOptions(e.category, items), e.sub), e.sub)}</select></div><div><label>置き場所</label><select data-lc="${n}">${locHtml(withCur(lo, e.location), e.location, true)}</select></div><div><label>期限</label><input type="date" data-ex="${n}" value="${esc(c.expiry || '')}"></div></div><div class="sub exs" data-es="${n}"></div></details>
-    <div class="sub">${c.fix ? `<span class="fixd" data-fx="${n}">前回の修正を適用</span> ・ ` : ''}<span data-bg="${n}">${e.catSrc === 'auto' && e.category ? '<span class="auto" title="自動で分類しました。違えば選び直せます">自動</span> ' : e.catSrc === 'ctx' ? '<span class="auto">追加先</span> ' : ''}</span>${c.dup ? '取り込み済み ・ ' : ''}${SRC[c.source] || ''} ${esc(c.boughtAt || '')}${c.discount ? ` ・ 値引 −¥${c.discount} 反映済み` : ''}${c.gap ? ' ・ 検算用(在庫には登録しません)' : ''}</div></div>`;
+    <details class="rvc" data-rc="${n}" ${rvOpen.has(c) ? 'open' : ''}><summary data-rcs="${n}">${rcText(e)}${expSum(c)}</summary><div class="grid2"><div><label>細かい分類</label><select data-sb="${n}">${selOpts(withCur(subOptions(e.category, items), e.sub), e.sub)}</select></div><div><label>置き場所</label><select data-lc="${n}">${locHtml(withCur(lo, e.location), e.location, true)}</select></div><div><label>期限</label><input type="date" data-ex="${n}" value="${esc(c.expiry || '')}"></div></div><div class="sub exs" data-es="${n}"></div></details>
+    <div class="sub">${c.fix ? `<span class="fixd" data-fx="${n}">前回の修正を適用</span> ・ ` : ''}<span data-bg="${n}">${e.catSrc === 'auto' && e.category ? '<span class="auto" title="自動で分類しました。違えば選び直せます">自動</span> ' : e.catSrc === 'ctx' ? '<span class="auto">指定</span> ' : ''}</span>${c.dup ? '取り込み済み ・ ' : ''}${SRC[c.source] || ''} ${esc(c.boughtAt || '')}${c.discount ? ` ・ 値引 −¥${c.discount} 反映済み` : ''}${c.gap ? ' ・ 検算用(在庫には登録しません)' : ''}</div></div>`;
   };
   const smTxt = (r) => `店名・日付: ${r.store || '(なし)'} ・ ${r.date ? dateJa(r.date) : '(日付なし)'}(タップで直す)`;
   const add = (rid) => `<button type="button" class="b" data-add="${rid ?? ''}" style="width:100%">＋ 品目を追加${multi ? `(${rid + 1}枚目)` : ''}</button>`;
@@ -1088,7 +1028,7 @@ function reviewDialog() {
   d.innerHTML = `<div class="phbar" id="phbar"><div class="row">${hasPh ? `<button type="button" class="b grow" id="phtg" aria-expanded="${ph.open}" aria-controls="phpn">📷 写真を${ph.open ? 'しまう' : '見ながら直す'}</button>` : ''}<button type="button" class="b grow" id="jump" hidden></button></div>
   ${hasPh ? `<div id="phpn" ${ph.open ? '' : 'hidden'}><div class="phw"><div class="phc">${phSel}<button type="button" class="b" data-zm="-1" aria-label="写真を小さくする">－</button><button type="button" class="b" data-zm="1" aria-label="写真を大きくする">＋</button><button type="button" class="b" id="phfs">全画面</button></div>
   <div class="phv" tabindex="0" role="region" aria-label="レシートの写真(指でなぞると動かせます)"><img id="phimg" src="${receipts[ph.sel].photo}" alt="レシートの写真" style="width:${ph.zoom}%"></div></div></div>` : ''}</div>
-  <h3 id="dlg-h" tabindex="-1" autofocus>${manual ? '写真を見ながら入力してください' : 'この内容で登録しますか?'}</h3>${acb()}${ctxEmpty() ? '' : '<button type="button" class="b wide" id="acall">手で変えた行も、追加先にそろえる</button>'}<p class="sub">${manual ? '名前と金額を入れてください。次の欄へは「次へ」キーで進めます。' : '黄色の行は読み間違いかもしれません。写真を見て、名前・数量・金額を直せます。'}同じ名前が在庫にあれば数量を足します。</p>
+  <h3 id="dlg-h" tabindex="-1" autofocus>${manual ? '写真を見ながら入力してください' : 'この内容で登録しますか?'}</h3>${acb()}${ctxEmpty() ? '' : '<button type="button" class="b wide" id="acall">手で変えた行も、上の場所・分類にそろえる</button>'}<p class="sub">${manual ? '名前と金額を入れてください。次の欄へは「次へ」キーで進めます。' : '黄色の行は読み間違いかもしれません。写真を見て、名前・数量・金額を直せます。'}同じ名前の品があれば、数を足します。</p>
   <div class="dupb" id="dupb" role="status" hidden><div><span aria-hidden="true">⚠ </span><span id="dupt"></span></div><button type="button" class="b" id="dupbtn"></button></div>
   <datalist id="rv-names">${names.map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
   ${receipts.map(head).join('')}${draft.some((c) => c.rid === undefined) ? draft.map((c, i) => (c.rid === undefined ? row(c, i) : '')).join('') + add(undefined) : ''}
@@ -1124,12 +1064,13 @@ function reviewDialog() {
     $('#phbar').hidden = !hasPh && !n; paintDup();
   };
   // 重複の注意: 在庫の品に足される行に「◯◯さんが3日前に追加」のバッジ。上に件数と「注意のある行のチェックを外す」(元に戻せる)
-  const noteOf = (c) => (c.gap || !c.name.trim() ? null : addNote(items.find((i) => norm(i.name) === norm(c.name))));
+  const rowSame = (c) => (c.gap || !c.name.trim() ? null : findSame(items, c.name));
+  const noteOf = (c) => (c.gap || !c.name.trim() ? null : addNote(rowSame(c)?.item));
   const paintDup = () => {
     const rows = draft.filter((c) => noteOf(c));
     draft.forEach((c, i) => {
-      const el = d.querySelector(`[data-dn="${i}"]`); if (!el) return; const nt = noteOf(c);
-      el.hidden = !nt; el.classList.toggle('strong', !!nt?.strong); el.innerHTML = nt ? `<span class="dupi" aria-hidden="true">${nt.strong ? '⚠' : 'ℹ'}</span><span>${esc(nt.short)}</span>` : '';
+      const el = d.querySelector(`[data-dn="${i}"]`); if (!el) return; const nt = noteOf(c), r = rowSame(c), al = r && !r.exact ? `もうあります: ${r.item.name}(この品の数に足します)` : '';
+      el.hidden = !nt && !al; el.classList.toggle('strong', !!nt?.strong); el.innerHTML = nt || al ? `<span class="dupi" aria-hidden="true">${nt?.strong ? '⚠' : 'ℹ'}</span><span>${esc([al, nt?.short].filter(Boolean).join(' ・ '))}</span>` : '';
     });
     const b = $('#dupb'); b.hidden = !rows.length; if (!rows.length) return;
     $('#dupt').textContent = `${rows.length}件は最近追加された品です。重複していないか確認してください。`;
@@ -1160,13 +1101,13 @@ function reviewDialog() {
     e.onfocus = () => { if (!flagsOf(draft[n])?.nm) return; const v = e.value; e.select(); setTimeout(() => e.value === v && e.select(), 0); }; // 崩れた名前は全選択 → そのまま打てば置き換わる/候補が出る
     e.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); const nx = flagged().find((i) => i > n); (nx === undefined ? d.querySelector(`[data-pr="${n}"]`) : d.querySelector(`[data-nm="${nx}"]`)).focus(); } }; // 次へ: 要確認の行が続くならそこへ(金額は合っていることが多い)
   });
-  // 行の場所・分類の表示を、いまの値(手で選んだ値 > 追加先 > 自動)に合わせ直す
+  // 行の場所・分類の表示を、いまの値(手で選んだ値 > 指定 > 自動)に合わせ直す
   const syncRow = (n) => {
     const c = draft[n], card = d.querySelector(`[data-row="${n}"]`); if (!card) return;
     const e = rowEff(c), set = (sel, arr, v, mk = selOpts) => { sel.innerHTML = mk(withCur(arr, v), v, true); };
     set(card.querySelector('[data-ct]'), categoryOptions(items), e.category); set(card.querySelector('[data-sb]'), subOptions(e.category, items), e.sub); set(card.querySelector('[data-lc]'), locationOptions(items), e.location, locHtml);
     card.querySelector('[data-rcs]').innerHTML = rcText(e) + expSum(c);
-    card.querySelector('[data-bg]').innerHTML = e.catSrc === 'auto' && e.category ? '<span class="auto" title="自動で分類しました。違えば選び直せます">自動</span> ' : e.catSrc === 'ctx' ? '<span class="auto">追加先</span> ' : '';
+    card.querySelector('[data-bg]').innerHTML = e.catSrc === 'auto' && e.category ? '<span class="auto" title="自動で分類しました。違えば選び直せます">自動</span> ' : e.catSrc === 'ctx' ? '<span class="auto">指定</span> ' : '';
   };
   d.querySelectorAll('[data-ct]').forEach((e) => (e.onchange = () => { const c = draft[e.dataset.ct]; c.category = e.value; c.uc = true; c.us = false; delete c.sub; c.auto = false; syncRow(+e.dataset.ct); })); // 大分類を変えたら小分類はクリア
   d.querySelectorAll('[data-sb]').forEach((e) => (e.onchange = () => { const c = draft[e.dataset.sb], f = rowEff(c); c.category = f.category; c.uc = true; c.auto = false; c.us = true; if (e.value) c.sub = e.value; else delete c.sub; syncRow(+e.dataset.sb); }));
@@ -1174,9 +1115,9 @@ function reviewDialog() {
   d.querySelectorAll('[data-ex]').forEach((e) => (e.oninput = () => { const c = draft[e.dataset.ex]; c.ue = true; c.expiry = e.value; if (e.value) { c.expirySrc = '手入力'; delete c.expiryLevel; c.expiryFrom = /^\d{4}-\d{2}-\d{2}$/.test(c.boughtAt || '') ? c.boughtAt : todayStr(); } else for (const k of ['expiryKind', 'expirySrc', 'expiryLevel', 'expiryFrom', 'expNote']) delete c[k]; paintExp(+e.dataset.ex); }));
   d.querySelectorAll('[data-es]').forEach((e) => (e.onclick = (ev) => { const b = ev.target.closest('[data-xoff]'); if (!b) return; const n = +b.dataset.xoff, c = draft[n]; c.ue = true; for (const k of EXK) delete c[k]; paintExp(n); d.querySelector(`[data-ex="${n}"]`)?.focus(); }));
   d.querySelectorAll('[data-rc]').forEach((e) => (e.ontoggle = () => { const c = draft[e.dataset.rc]; if (c) e.open ? rvOpen.add(c) : rvOpen.delete(c); }));
-  $('#acall')?.addEventListener('click', () => { // 手で変えた行も追加先に合わせる(追加先で選んだ項目だけ)
+  $('#acall')?.addEventListener('click', () => { // 手で変えた行も指定に合わせる(指定で選んだ項目だけ)
     for (const c of draft) { if (addCtx.category) { c.uc = c.us = false; } if (addCtx.location) c.ul = false; }
-    reviewDialog(); toast('すべての行を追加先にそろえました');
+    reviewDialog(); toast('すべての行をそろえました');
   });
   d.querySelectorAll('[data-q]').forEach((e) => (e.oninput = () => (draft[e.dataset.q].qty = Math.max(1, +e.value || 1))));
   d.querySelectorAll('[data-pr]').forEach((e) => {
@@ -1215,7 +1156,7 @@ function reviewDialog() {
     let n = 0; const wheres = new Set();
     fixLearn(draft.filter((c) => c.on && c.name.trim() && c.ocrName && fixKey(c.ocrName) && fixKey(c.name) !== fixKey(c.ocrName) && !known.has(norm(c.ocrName))).map((c) => [fixKey(c.ocrName), c.name.trim()])); // 崩れ→直した名前を学習(端末内のみ)
     for (const c of draft.filter((x) => x.on && x.name.trim())) {
-      const ex = byName.get(norm(c.name)), e = rowEff(c); // e: 手で選んだ値 > 追加先 > 自動
+      const ex = byName.get(norm(c.name)) || findSame([...byName.values()], c.name)?.item, e = rowEff(c); // e: 手で選んだ値 > 指定 > 自動
       const keys = c.srcKey ? [c.srcKey] : [];
       let rec;
       if (ex) { // 同名の品は数量を足すだけ。場所・分類は、空のときだけ補う(上書きしない)
@@ -1225,147 +1166,227 @@ function reviewDialog() {
         if (!ex.location && e.location) { rec.location = e.location; au = au || e.locSrc === 'auto'; }
         if (au) rec.auto = true;
         if (c.expiry && (c.ue || !ex.expiry || ex.qty <= 0)) { if (c.expirySrc === '手入力') xsJudge(ex, c.expiry); putExpiry(rec, { date: c.expiry, kind: c.expiryKind, src: c.expirySrc || '手入力', from: c.expiryFrom || todayStr(), level: c.expiryLevel }); }
-      } else rec = { name: c.name.trim(), qty: c.qty, category: e.category, ...(e.sub ? { sub: e.sub } : {}), location: e.location, minQty: 0, buyQty: 1, price: c.price || 0, boughtAt: c.boughtAt || '', source: c.source, srcKeys: keys, ...(e.auto ? { auto: true } : {}) };
+      } else rec = { id: newId(), name: c.name.trim(), qty: c.qty, category: e.category, ...(e.sub ? { sub: e.sub } : {}), location: e.location, minQty: 0, buyQty: 1, price: c.price || 0, boughtAt: c.boughtAt || '', source: c.source, srcKeys: keys, ...(e.auto ? { auto: true } : {}) };
       if (!ex && c.expiry) putExpiry(rec, { date: c.expiry, kind: c.expiryKind, src: c.expirySrc || '手入力', from: c.expiryFrom || todayStr(), level: c.expiryLevel });
       if (rec.location) wheres.add(rec.location);
       rec = withLog(ex || null, stampAdd(ex || null, rec)); // 数量の履歴・最後に追加した記録を追記
-      save(rec).catch(() => {}); byName.set(norm(c.name), rec); n++; // 送信は待たず、失敗は toast で知らせる
+      save(rec).catch(() => {}); byName.set(norm(rec.name), rec); n++; // 送信は待たず、失敗は toast で知らせる
     }
-    d.close(); toast(`${wheres.size === 1 ? `${[...wheres][0]}に` : ''}${n}件を登録しました`); tab = 'stock'; render();
+    d.close(); toast(`${wheres.size === 1 ? `${[...wheres][0]}に` : ''}${n}件を登録しました`); go('stock');
   };
   draft.forEach((c, n) => c.expirySrc === '予測' && paintExp(n));
-  refresh(true); cnt(); ctxHook = () => reviewDialog(); // 追加先が変わったら、画面を作り直す(手で変えていない行が追加先に変わる)
+  refresh(true); cnt(); ctxHook = () => reviewDialog(); // 指定が変わったら、画面を作り直す(手で変えていない行が指定に変わる)
   const sync = () => d.style.setProperty('--phh', `${$('#phbar').offsetHeight}px`);
   openDlg('review');
   d.scrollTop = st; sync();
   if (img) { img.addEventListener('load', sync); }
 }
 
-// ---------- バーコード追加 ----------
-// 「確認なしで追加」(hs-scanauto。既定オフ=いままでどおり読むたびに登録フォーム)。オンのときは、カメラを開いたまま、番号を読むと確認なしで足す:
-//   登録済みの品(番号一致) → その場で数量を足す(場所・分類はそのまま) / 初めての番号で名前が見つかった → 追加先 > 自動分類・自動の期限で登録
+// ---------- 追加(バーコード・名前) ----------
+// 「読んだらすぐ追加」(hs-scanauto。既定オン。設定で「毎回たしかめる」にできる)。カメラを開いたまま、番号を読むと足す:
+//   登録済みの品(番号一致) → その場で数量を足す(場所・分類はそのまま) / 初めての番号で名前が見つかった → 指定した場所 > 自動分類・自動の期限で登録
 //   名前が見つからない・重複の疑い(他の人が期間内に追加。hs-scandup が既定オン) → フォームを出して聞く。終わるとカメラを開き直して続ける
 // 同じ番号の二重読みは barcode.js の makeGuard で防ぐ(映り続けている間と、直前から3秒は読まない)
-const scanAuto = () => lsGet('hs-scanauto') === '1';
+const scanAuto = () => lsGet('hs-scanauto') !== '0';
 const scanDup = () => lsGet('hs-scandup') !== '0';
-// 追加先 > 自動分類 で、新しい品の分類・置き場所を決める(フォームの classForm と同じ優先。手で選ぶ欄が無いので touched は全部 false)
-function autoPlace(name, id) {
-  const x = addCtx, catX = x.category || '', subX = catX ? x.sub || '' : '', locX = x.location || '';
+// 指定した場所・分類 > 自動分類 で、新しい品の分類・置き場所を決める(フォームの classForm と同じ優先。手で選ぶ欄が無いので touched は全部 false)
+function autoPlace(name, id, x = addCtx) {
+  const catX = x.category || '', subX = catX ? x.sub || '' : '', locX = x.location || '';
   const r = autoClassify({ id, name, category: catX, sub: subX, location: locX }, items, { locs: locationOptions(items) });
   const category = catX || r.category, sub = subX || r.sub, location = locX || r.location;
   return { category, sub, location, auto: !!((!catX && category) || (!locX && location)), touched: { c: false, s: false, l: false } };
 }
 // 自動の期限(登録フォームと同じ: 前回 > 予測。いまの期限が残っている品は変えない)
-async function autoB(name, code, same) {
+async function autoB(name, code, same, ctx = addCtx) {
   if ((same && same.expiry && same.qty > 0) || !name || !autoExp()) return {};
   const pv = prevInterval(name, code);
   if (pv) return { date: plusDays(todayStr(), pv.days), kind: pv.kind, src: '前回', from: todayStr() };
-  const v = autoPlace(name, same?.id), r = autoPred(await predictSafe({ name, category: v.category, sub: v.sub, location: v.location }));
+  const v = autoPlace(name, same?.id, ctx), r = autoPred(await predictSafe({ name, category: v.category, sub: v.sub, location: v.location }));
   return r ? { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() } : {};
 }
-const AUTO_HTML = `<div class="sap" id="sap"><button type="button" class="sab" id="sa-sw" role="switch" aria-checked="false"><span class="sak" aria-hidden="true"></span><span class="sat"><b>確認なしで追加</b><span class="sub" id="sa-h"></span></span></button>
-  <div id="sa-opt" hidden><label class="swl"><input type="checkbox" id="sa-dup"><span>重複の疑いのときだけ確認する</span></label>
-  <div class="sas"><span id="sa-sl">1回に足す数</span><button type="button" class="b" id="sa-m" aria-label="1回に足す数を減らす">−</button><output id="sa-n" aria-labelledby="sa-sl">1</output><button type="button" class="b" id="sa-p" aria-label="1回に足す数を増やす">＋</button></div></div></div>`;
-const RES_HTML = `<div class="sar" id="sar"><div id="sa-res" role="status" aria-live="polite"></div><div class="sat2" id="sa-bar" hidden><span id="sa-cnt"></span><button type="button" class="b" id="sa-undo" hidden>直前の1件を元に戻す</button></div></div>`;
+
+// 追加の画面を開いているあいだの記録(バーコードと名前で共通)。ops: [{before, after}] 新しい順に取り消せる
+let ses = null;
+const newSes = () => ({ ops: [], msg: '', t: 0 });
+const sesHtml = () => '<div id="ses"><div class="found" id="sar" hidden><div id="sa-res" role="status" aria-live="polite"></div><div class="two" id="sa-bar"><button type="button" class="b" id="sa-undo">元に戻す</button><button type="button" class="b" id="sa-more">もう1つ</button></div></div><div id="sa-list"></div></div>';
+function paintSes() {
+  const box = $('#ses'); if (!box || !ses) return;
+  const op = ses.ops[ses.ops.length - 1], a = op?.after;
+  $('#sar').hidden = !op && !ses.msg; $('#sa-bar').hidden = !op;
+  setHtml($('#sa-res'), `${ses.msg ? `<div class="sub">${esc(ses.msg)}</div>` : ''}${a ? `${ses.msg ? '' : '<div class="okt">追加しました</div>'}<div class="ttl">${esc(a.name)}</div><div class="sub">${a.location ? `${esc(a.location)}に入れました。` : ''}いま${esc(a.qty)}個</div>` : ''}`);
+  const names = [...new Map(ses.ops.map((o) => [o.after.id, o.after.name])).values()];
+  setHtml($('#sa-list'), names.length ? `<h4 class="sec" id="sa-cnt">今回追加したもの ${names.length}つ</h4><p class="sub">${names.map(esc).join('、')}</p>` : '');
+  $('#sa-undo').onclick = () => {
+    if (!lateTap()) return; const o = ses.ops.pop(); if (!o) return;
+    ses.msg = `「${o.after.name}」の追加を取り消しました`; undoOp(o).catch(() => {}); paintSes(); ses.onUndo?.();
+  };
+  $('#sa-more').onclick = () => {
+    const o = ses.ops[ses.ops.length - 1], cur = o && items.find((i) => i.id === o.after.id); if (!cur) return;
+    added(cur, recQty(cur, { ...cur, qty: cur.qty + 1 }));
+  };
+}
+// 保存して、今回の記録に足す
+function added(before, after, S = ses) {
+  const op = { before, after }; tapT = Date.now(); if (S) { S.ops.push(op); S.msg = ''; }
+  save(after).catch(() => {}); try { navigator.vibrate?.(30); } catch {}
+  if (S && S === ses && dlg.open) paintSes(); else toast(`「${after.name}」を追加しました`, () => undoOp(op)); // 調べているあいだに画面が閉じられた
+}
+
 async function barcodeAdd() {
-  const d = $('#dlg'); openDlg('barcode');
-  const guard = makeGuard(), S = { n: 0, msg: '', undo: null, name: '', step: 1, t: 0 };
-  const paintAuto = () => {
-    const sw = d.querySelector('#sa-sw'); if (!sw) return; // フォームなどに画面が変わったあとは何もしない
-    const on = scanAuto();
-    sw.setAttribute('aria-checked', on); d.querySelector('#sa-h').textContent = on ? '読み取るとすぐ足します' : '読み取るたびに確認の画面を出します';
-    d.querySelector('#sa-opt').hidden = !on; d.querySelector('#sa-dup').checked = scanDup(); d.querySelector('#sa-n').textContent = S.step;
-    d.querySelector('#sa-res').textContent = S.msg; d.querySelector('#sar').classList.toggle('on', on || !!S.n);
-    d.querySelector('#sa-bar').hidden = !S.n && !S.undo; d.querySelector('#sa-cnt').textContent = `今回 ${S.n}品`; d.querySelector('#sa-undo').hidden = !S.undo;
-  };
-  const say = (m, keep) => { S.msg = m; clearTimeout(S.t); paintAuto(); if (m && !keep) S.t = setTimeout(() => { S.msg = ''; paintAuto(); }, 5000); };
-  // 保存できたら(確認なしでも、フォームからでも): 今回の合計・直前の1件を戻す
-  const saved = ({ same, rec, name, add }, quiet) => {
-    S.n++; S.name = name; S.undo = () => (same ? save(same) : store.remove(rec.id));
-    if (quiet) try { navigator.vibrate?.(30); } catch {}
-    say(same ? `✓ ${name} +${add}(いま${rec.qty}個)` : `✓ ${name} を登録(${rec.location || '場所はおまかせ'}・${add}個)`);
-  };
+  const d = $('#dlg'); openDlg('barcode'); ses ||= newSes();
+  const guard = makeGuard(), hid = curHid; const my = ses; let next = '', files = null, ended = false, looking = false;
+  const say = (m) => { const e = d.querySelector('#bs'); if (e) e.textContent = m; };
   const onCode = async (code) => {
-    if (!scanAuto()) return true; // オフ: いつもどおり登録フォーム
-    const c = canonCode(code); let same = items.find((i) => canonCode(i.barcode) === c), name = same?.name || '';
+    if (!scanAuto()) return true; // 毎回たしかめる: 読むたびにフォーム
+    const c = canonCode(code), ctx = { ...addCtx }; let same = items.find((i) => canonCode(i.barcode) === c), name = same?.name || '';
+    const ask = () => { if (ended) askLater(c, ctx); return !ended; }; // フォームで聞く。もう「終わる」が押されていたら、あとから聞く
+    looking = true; try {
     if (!same) {
-      say(`${c} の商品名を調べています…`, true);
+      say('商品の名前を調べています…');
       try { name = await lookupName(c); } catch { name = ''; }
-      if (!name) { say(''); return true; } // 名前が見つからない: フォームで聞く
-      same = items.find((i) => norm(i.name) === norm(name));
+      if (curHid !== hid) return false; // 待っているあいだに家が切り替わった
+      if (!name) return ask(); // 名前が見つからない: フォームで聞く
+      const r = findSame(items, name); if (r && !r.exact) return ask(); // 書き方だけ違う品がある: 同じ品かフォームで聞く
+      same = r?.item;
     }
-    if (!scanAuto() || (same && scanDup() && dupSuspect(same))) { say(''); return true; } // 切り替えられた/重複の疑い: フォームで確認
-    const v = autoPlace(name, same?.id), B = await autoB(name, c, same), add = S.step;
-    if (same) same = items.find((i) => i.id === same.id) || same; // 待っているあいだに変わっていれば最新を使う
-    const rec = barcodeRec({ same, name, code: c, add, v, B });
-    saveQty(same || null, rec).catch(() => {});
-    guard.mark(code); saved({ same: same || null, rec, name, add }, true);
+    if (same && scanDup() && dupSuspect(same)) return ask(); // 重複の疑い: フォームで確認
+    const v = autoPlace(name, same?.id, ctx), B = await autoB(name, c, same, ctx);
+    if (curHid !== hid) return false;
+    same = items.find((i) => i.id === same?.id) || items.find((i) => canonCode(i.barcode) === c || norm(i.name) === norm(name)); // 待っているあいだに変わっていれば最新を使う
+    added(same || null, recQty(same || null, addRec({ same, name, code: c, add: 1, v, B })), my); // 途中で「終わる」が押されていても、読んだ品は入れる
+    guard.mark(code); say('続けて、次の品をかざしてください');
     return false;
+    } finally { looking = false; }
+  };
+  // 画面を閉じたあとで、聞くことが出てきた品: ほかの画面を開いていなければフォームを出す
+  const askLater = async (c, ctx) => {
+    if (d.open) return toast(`読んだ品(${c})の名前が分かりませんでした。もう一度読んでください`);
+    ses = newSes(); setCtx({ ...ctx }); openDlg('barcode'); const S = ses; await barcodeForm(d, c);
+    if (d.open && ses === S) d.close(); if (S.ops[0]) toast(`「${S.ops[0].after.name}」を追加しました`, () => undoOp(S.ops[0]));
   };
   const mount = () => {
-    d.querySelector('h3')?.setAttribute('id', 'dlg-h');
-    d.querySelector('#bs')?.insertAdjacentHTML('afterend', acb()); // カメラを先頭に保つ(追加先と設定は下) // 読み取り画面の上に追加先バー(読み取りの部品 barcode.js は変えずに差し込む)
-    d.querySelector('#bs')?.insertAdjacentHTML('afterend', AUTO_HTML);
-    d.querySelector('#bv')?.insertAdjacentHTML('afterend', RES_HTML);
-    const set = (k, v) => { lsSet(k, v); paintAuto(); };
-    d.querySelector('#sa-sw').onclick = () => { set('hs-scanauto', scanAuto() ? '0' : '1'); say(scanAuto() ? '確認なしで追加: オン' : '確認なしで追加: オフ'); };
-    d.querySelector('#sa-dup').onchange = (e) => set('hs-scandup', e.target.checked ? '1' : '0');
-    d.querySelector('#sa-m').onclick = () => { S.step = Math.max(1, S.step - 1); paintAuto(); };
-    d.querySelector('#sa-p').onclick = () => { S.step = Math.min(9, S.step + 1); paintAuto(); };
-    d.querySelector('#sa-undo').onclick = () => { const u = S.undo; if (!u) return; S.undo = null; S.n = Math.max(0, S.n - 1); Promise.resolve().then(u).catch(() => {}); say(`↩ ${S.name} の追加を取り消しました`); };
-    paintAuto();
+    d.querySelector('#b-mid').innerHTML = ctxLine() + sesHtml();
+    d.querySelector('#b-low').innerHTML = `<h4 class="sec">バーコードがないとき</h4><div class="two"><button type="button" class="b" id="b-name">名前で追加</button><label class="b filebtn">レシートを撮る<input type="file" id="b-rc" accept="image/*" capture="environment" class="vh"></label></div><button type="button" class="b wide" id="b-etc">ほかの入れ方</button>`;
+    const leave = (to) => { next = to; d.querySelector('#bx').click(); };
+    d.querySelector('#b-name').onclick = () => leave('name');
+    d.querySelector('#b-etc').onclick = () => leave('import');
+    d.querySelector('#b-rc').onchange = (e) => { files = [...e.target.files]; if (files.length) leave('import'); };
+    paintSes();
   };
   for (;;) {
     ctxHook = null;
-    const sp = scan(d, { guard, onCode });
+    const sp = scan(d, { guard, onCode, full: true });
     mount();
-    const code = await sp; if (!code) return d.close();
-    if (!(await barcodeForm(d, code, { onSaved: (x) => saved(x) }))) return d.close(); // false=終了 / true=続けて読む
+    const code = await sp;
+    if (!code) {
+      ended = true; if (looking) toast('読んだ品の名前を調べています…');
+      if (!d.open || curHid !== hid) return;
+      if (next === 'name') return nameDialog();
+      d.close(); if (next !== 'import') return;
+      await new Promise((r) => setTimeout(r, 30)); // 閉じる後始末が済んでから移る
+      go('import'); if (files?.length) startPhotos(files, $('#rcs'));
+      return;
+    }
+    if (!(await barcodeForm(d, code))) return d.open && d.close(); // false=終了 / true=続けて読む
     guard.mark(code); // フォームのあいだに映っていた番号を、カメラの再開直後にもう一度読まない
   }
 }
 
-// 読み取った番号の品を作る/数量を足す(登録フォームと確認なしスキャンで共通)。same=登録済み・同名の品、v=分類・置き場所、B=期限
-function barcodeRec({ same, name, code, add, v, B }) {
-  if (!same) { const rec = { id: newId(), name, qty: add, category: v.category, ...(v.sub ? { sub: v.sub } : {}), location: v.location, minQty: 0, buyQty: 1, barcode: code, source: 'barcode', ...(v.auto ? { auto: true } : {}) }; if (B.date) putExpiry(rec, B); return rec; }
-  const rec = { ...same, qty: same.qty + add, barcode: code }; // 登録済み・同名の品は数量を足すだけ。場所・分類は、空のときと手で選び直したときだけ入れる(追加先では上書きしない)
+// 品を作る/数量を足す(登録フォーム・すぐ追加・名前で共通)。same=登録済み・同名の品、v=分類・置き場所、B=期限
+function addRec({ same, name, code, add, v, B = {}, source = 'barcode' }) {
+  if (!same) { const rec = { id: newId(), name, qty: add, category: v.category, ...(v.sub ? { sub: v.sub } : {}), location: v.location, minQty: 0, buyQty: 1, ...(source === 'manual' ? { expiry: '' } : {}), ...(code ? { barcode: code } : {}), source, ...(v.auto ? { auto: true } : {}) }; if (B.date) putExpiry(rec, B); return rec; }
+  const rec = { ...same, qty: same.qty + add, ...(code ? { barcode: code } : {}) }; // 登録済み・同名の品は数量を足すだけ。場所・分類は、空のときと手で選び直したときだけ入れる(指定した場所では上書きしない)
   const catNew = v.touched.c || v.touched.s || !same.category, locNew = v.touched.l || !same.location;
   if (catNew) { rec.category = v.category; if (v.sub) rec.sub = v.sub; else delete rec.sub; }
   if (locNew) rec.location = v.location;
   if ((catNew || locNew) && v.auto) rec.auto = true; else if (v.touched.c || v.touched.s || v.touched.l) delete rec.auto;
   if (B.date) { if (B.src === '手入力' || B.src === '写真') xsJudge(same, B.date); putExpiry(rec, B); } // 数量を足すだけなら期限は変えない(新しい期限を入れたときだけ更新)
+  else if (same.qty <= 0 && same.expiry) putExpiry(rec, {}); // 使い切った品の期限は、前の品のもの
   return rec;
 }
+
+// 書き方だけ違う品がもうあるときの案内(卵 と たまご など)。既定では、ある品に足す
+const sameHtml = (i) => `<div class="same"><span>${i.qty > 0 ? 'もうあります' : '登録済みです'}: <b>${esc(i.name)}</b>(${i.qty > 0 ? `いま${esc(i.qty)}個` : 'いまは無し'})。追加すると「${esc(i.name)}」の数が増えます。</span><button type="button" class="link" data-other>別の品として入れる</button></div>`;
+
+// 名前で追加。場所・分類は自動で決める。続けて入れられるように、追加しても閉じない
+function nameDialog(name0 = '', memo = '') {
+  const d = $('#dlg'); openDlg('name'); ses ||= newSes(); ctxHook = null;
+  d.innerHTML = `<form id="n-form" autocomplete="off"><h3 id="dlg-h">名前で追加</h3><div class="wadd"><input id="f-n" autofocus enterkeyhint="done" autocorrect="off" placeholder="品の名前" aria-label="品の名前" value="${esc(name0)}"><button type="submit" class="b p" id="ok">追加</button></div></form>
+  <div id="f-dup" role="status"></div>${ctxLine()}${memo ? `<p class="sub">読み取った文字: ${esc(memo.slice(0, 200))}</p>` : ''}${sesHtml()}<div id="n-list"></div>
+  <div class="stickybar"><button type="button" class="b" id="n-bc">バーコードで追加</button><button type="button" class="b p" id="cx">終わる</button></div>`;
+  const inp = $('#f-n'), list = $('#n-list'); let busy = false, other = false; const put = new Set(); // other: 「別の品として入れる」を選んだ
+  const found = () => { const r = findSame(items, inp.value); return r && (r.exact || !other) ? r : null; }, sameOf = () => found()?.item || null;
+  const paintList = () => {
+    const chip = (i) => `<button type="button" class="chip" data-id="${esc(i.id)}" ${put.has(i.id) ? 'disabled' : ''}>${put.has(i.id) ? '入れました: ' : ''}${esc(i.name)}</button>`;
+    const part = (t, a) => (a.length ? `<h4 class="sec">${t}</h4><div class="chips">${a.map(chip).join('')}</div>` : '');
+    if (inp.value.trim()) return setHtml(list, part('前に入れた品から選ぶ', search(items, inp.value).hits.slice(0, 12)));
+    const when = (i) => +i.lastAdd?.t || +i.updatedAt || 0, a = [...items].sort((x, y) => when(y) - when(x)), st = (s) => a.filter((i) => stateOf(i) === s).slice(0, 12), none = st('none'), low = st('low');
+    setHtml(list, part('いま無いもの', none) + part('少ないもの', low) + part('最近入れたもの', a.filter((i) => !none.includes(i) && !low.includes(i)).slice(0, 12)));
+  };
+  const paint = () => {
+    const r = found(), ex = r?.item, nt = addNote(ex);
+    setHtml($('#f-dup'), r && !r.exact ? sameHtml(ex) + noteHtml(nt) : ex ? `<p class="sub">「${esc(ex.name)}」は登録済みです(いま${esc(ex.qty)}個)。追加すると数が増えます。</p>${noteHtml(nt)}` : '');
+    $('#ok').textContent = nt ? 'それでも追加する' : '追加';
+  };
+  const put1 = async (name, ex) => {
+    if (busy) return; busy = true; const hid = curHid, my = ses, ctx = { ...addCtx };
+    const B = await autoB(ex?.name || name, '', ex, ctx);
+    busy = false; if (curHid !== hid) return; // 待っているあいだに閉じられても、入れた品は保存する
+    const same = ex ? items.find((i) => i.id === ex.id) || ex : items.find((i) => norm(i.name) === norm(name));
+    added(same || null, recQty(same || null, addRec({ same, name, add: 1, v: autoPlace(name, same?.id, ctx), B, source: 'manual' })), my);
+    if (same) put.add(same.id);
+    return ses === my && inp.isConnected;
+  };
+  $('#n-form').onsubmit = async (e) => {
+    e.preventDefault(); const name = inp.value.trim(); if (!name) return inp.focus();
+    if (await put1(name, sameOf())) { inp.value = ''; other = false; paint(); paintList(); inp.focus(); d.scrollTop = 0; }
+  };
+  inp.oninput = () => { other = false; paint(); paintList(); };
+  $('#f-dup').onclick = (e) => { if (e.target.closest('[data-other]')) { other = true; paint(); inp.focus(); } };
+  list.onclick = async (e) => {
+    const b = e.target.closest('[data-id]'), i = b && items.find((x) => x.id === b.dataset.id); if (!i) return;
+    if (dupSuspect(i) && sameOf()?.id !== i.id) { inp.value = i.name; paint(); paintList(); d.scrollTop = 0; return; } // 重複の疑い: 注意を見せて、もう一度押してもらう
+    if (await put1(i.name, i)) { if (inp.value) { inp.value = ''; paint(); paintList(); } else { b.disabled = true; b.textContent = `入れました: ${i.name}`; } d.scrollTop = 0; }
+  };
+  ses.onUndo = () => { put.clear(); list._h = null; paint(); paintList(); };
+  $('#cx').onclick = () => d.close();
+  $('#n-bc').onclick = () => barcodeAdd();
+  paint(); paintList(); paintSes(); inp.focus();
+  if (autoExp()) setTimeout(() => loadSL().catch(() => {}), 400); // 自動予測のために先に読んでおく
+}
+
 // 読み取った番号の登録フォーム。登録済みなら数量を足す。戻り値: 続けるか
-// opts.onSaved({same, rec, name, add}): 保存したあとに呼ぶ(確認なしスキャンの「今回◯品」「元に戻す」用)
 // 名前の検索・見つからないときの案内・パッケージ文字の読み取り(OCR)は lookup-ui.js。登録すると、品目にこの番号(barcode)が付き、次からは検索せずに出る
-function barcodeForm(d, code0, opts = {}) {
+function barcodeForm(d, code0) {
   return new Promise(async (resolve) => {
     let bc, ui;
     try { [bc, ui] = await Promise.all([import('./barcode.js'), import('./lookup-ui.js')]); } // barcode.js は読み込み済み
     catch { toast('読み込みに失敗しました。通信を確認して、もう一度お試しください'); return resolve(false); }
     const code = bc.canonCode(code0); // 12桁(UPC-A)・13桁・UPC-E の表記の違いをそろえる
     const ex = items.find((i) => bc.canonCode(i.barcode) === code);
-    d.innerHTML = `<form id="b-form" autocomplete="off"><h3 id="dlg-h">${ex ? '登録済みの商品' : '新しい商品'}</h3><div class="sub">バーコード ${esc(code)}</div>${acb()}
+    d.innerHTML = `<form id="b-form" autocomplete="off"><h3 id="dlg-h">${ex ? 'この品は登録済みです' : 'はじめての品です。名前を教えてください'}</h3><div class="sub">バーコード ${esc(code)}</div>${ctxLine()}
     <label for="b-n">名前</label><input id="b-n" value="${esc(ex?.name || '')}" placeholder="${ex ? '' : '商品名を検索中…'}">
     <div id="b-dup"></div>
     <div class="sub" id="b-note" role="status" aria-live="polite" style="margin-top:4px"></div><div id="b-help" hidden></div>
-    <div class="grid2"><div><label for="b-q">${ex ? `追加する数(いま ${ex.qty})` : '数量'}</label><input id="b-q" type="number" inputmode="numeric" enterkeyhint="done" min="1" value="1"></div>
-    <div><label for="b-c">カテゴリ</label><select id="b-c"></select></div><div><label for="b-s">小分類</label><select id="b-s"></select></div><div><label for="b-l">置き場所</label><select id="b-l"></select></div></div>
-    <div class="exr" id="b-ex"><div class="exl" id="b-et" role="status" aria-live="polite"></div><label class="b p filebtn xbig">📷 期限を撮る<input type="file" accept="image/*" capture="environment" class="vh" id="b-ep"></label><div class="exa"><button type="button" class="b" id="b-ei">日付を入力</button><button type="button" class="b" id="b-ex-x" hidden>外す</button></div></div>
-    <div class="sub" id="b-h" style="margin-top:4px">${ex ? '登録済みの商品なので、置き場所・分類はそのままです(変えるときだけ選びます)。' : ''}</div>
-    <div class="btns" style="margin-top:12px"><button type="button" class="b" id="bx">終了</button><button type="button" class="b" id="b-no" hidden>追加しない(重複でした)</button><button type="submit" class="b p grow" id="bok">${ex ? '数量を追加して次へ' : '登録して次へ'}</button></div></form>`;
+    <label for="b-q">${ex ? `追加する数(いま ${esc(ex.qty)})` : '数'}</label><input id="b-q" type="number" inputmode="numeric" enterkeyhint="done" min="1" value="1">
+    <details class="more"><summary>期限・置き場所も入れる</summary>
+    <div class="exr" id="b-ex"><div class="exl" id="b-et" role="status" aria-live="polite"></div><label class="b filebtn xbig2">期限を撮る<input type="file" accept="image/*" capture="environment" class="vh" id="b-ep"></label><div class="exa"><button type="button" class="b" id="b-ei">日付を入力</button><button type="button" class="b" id="b-ex-x" hidden>外す</button></div></div>
+    <div class="grid2"><div><label for="b-l">置き場所</label><select id="b-l"></select></div><div><label for="b-c">分類</label><select id="b-c"></select></div><div><label for="b-s">細かい分類</label><select id="b-s"></select></div></div>
+    <div class="sub" id="b-h" style="margin-top:4px">${ex ? '置き場所・分類は、変えるときだけ選びます。' : ''}</div></details>
+    <div class="btns" style="margin-top:16px"><button type="button" class="b" id="bx">終わる</button><button type="button" class="b" id="b-no" hidden>追加しない(重複でした)</button><button type="submit" class="b p grow" id="bok">${ex ? '数を足す' : '追加する'}</button></div></form>`;
     const n = d.querySelector('#b-n'); let typed = false, stopUi = () => {};
     // 重複の注意: 登録済み・同名の品に足すとき、最近の追加を知らせる。出ているときは「それでも追加する」/「追加しない」
-    const sameNow = () => ex || (n.value.trim() ? items.find((i) => norm(i.name) === norm(n.value)) : null);
+    let other = false; // 「別の品として入れる」を選んだ
+    const found = () => { const r = findSame(items, n.value); return r && (r.exact || !other) ? r : null; }, sameNow = () => ex || found()?.item || null;
     const paintDup = () => {
       const s = sameNow(), nt = addNote(s), box = d.querySelector('#b-dup'); if (!box) return;
-      const h = noteHtml(nt); if (box.innerHTML !== h) box.innerHTML = h;
+      const r = ex ? null : found(), h = (r && !r.exact ? sameHtml(r.item) : '') + noteHtml(nt); if (box.innerHTML !== h) box.innerHTML = h;
       d.querySelector('#b-no').hidden = !nt;
-      d.querySelector('#bok').textContent = nt ? 'それでも追加する' : ex ? '数量を追加して次へ' : '登録して次へ';
+      d.querySelector('#bok').textContent = nt ? 'それでも追加する' : ex ? '数を足す' : '追加する';
     };
+    d.querySelector('#b-dup').onclick = (e) => { if (e.target.closest('[data-other]')) { other = true; paintDup(); } };
     paintDup();
-    // 登録済みの商品は、いまの場所・分類を表示するだけ(追加先は使わない)。新しい商品は 手で選んだ値 > 追加先 > 自動分類
+    // 登録済みの商品は、いまの場所・分類を表示するだけ(指定は使わない)。新しい商品は 手で選んだ値 > 指定 > 自動分類
     const cf = classForm({ fC: d.querySelector('#b-c'), fS: d.querySelector('#b-s'), fL: d.querySelector('#b-l'), getName: () => n.value, id: ex?.id, init: ex ? { category: canonCategory(ex.category, guessClass(ex.name).category), sub: ex.sub, location: canonLocation(ex.location, ex.name), auto: ex.auto } : {}, useCtx: !ex,
       onChange: () => { if (!ex) d.querySelector('#b-h').textContent = cf.hint(); } });
     ctxHook = () => cf.recompute();
@@ -1394,11 +1415,11 @@ function barcodeForm(d, code0, opts = {}) {
     let ct; const recompute = () => { clearTimeout(ct); ct = setTimeout(() => (expP = compute()), 250); };
     expP = compute(); paintB();
     const setB = (r) => { Object.assign(B, { date: r.date, kind: KINDS.includes(r.kind) ? r.kind : '', src: r.src, from: todayStr(), note: '', level: '', user: true }); paintB(); };
-    d.querySelector('#b-ep').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) expirySheet(f, { from: d.querySelector('#b-ep'), doneFocus: () => d.querySelector('#bok'), onPick: (r) => setB({ ...r, src: '写真' }) }); }; // 撮って決めたら、すぐ「登録して次へ」を押せる位置へ
+    d.querySelector('#b-ep').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) expirySheet(f, { from: d.querySelector('#b-ep'), doneFocus: () => d.querySelector('#bok'), onPick: (r) => setB({ ...r, src: '写真' }) }); }; // 撮って決めたら、すぐ「追加する」を押せる位置へ
     d.querySelector('#b-ex-x').onclick = () => { tok++; Object.assign(B, { date: '', kind: '', src: '', from: '', note: '', level: '', user: true }); paintB(); d.querySelector('#b-ei').focus(); };
     d.querySelector('#b-ei').onclick = () => expiryInputSheet(B, { info: () => { const v = cf.values(); return { name: n.value, category: v.category, sub: v.sub, location: v.location }; }, code, from: d.querySelector('#b-ei'), onDone: (S) => { tok++; Object.assign(B, { date: S.date, kind: S.kind, src: S.date ? S.src : '', from: S.date ? S.from : '', note: S.note || '', level: S.date && S.src === '予測' ? S.level || '' : '', user: true }); paintB(); } });
-    n.oninput = () => { typed = true; if (!ex) cf.recompute(); recompute(); paintDup(); };
-    const apply = (name, fromOcr) => { n.value = name; if (fromOcr) typed = true; cf.recompute(); recompute(); paintDup(); }; // 検索結果・OCRの候補を名前欄へ。分類は 手で選んだ値 > 追加先 > 名前からの推定
+    n.oninput = () => { typed = true; other = false; if (!ex) cf.recompute(); recompute(); paintDup(); };
+    const apply = (name, fromOcr) => { n.value = name; if (fromOcr) typed = true; cf.recompute(); recompute(); paintDup(); }; // 検索結果・OCRの候補を名前欄へ。分類は 手で選んだ値 > 指定 > 名前からの推定
     if (!ex) stopUi = ui.mountLookup(d, { code, input: n, apply, isTyped: () => typed });
     d.querySelector('#bx').onclick = () => { stopUi(); resolve(false); };
     d.querySelector('#b-no').onclick = () => { stopUi(); toast('追加しませんでした'); resolve(true); }; // 重複だった: 何も保存せず次のスキャンへ
@@ -1409,12 +1430,9 @@ function barcodeForm(d, code0, opts = {}) {
       if (sent) return; sent = true;
       if (!B.user) await Promise.race([expP, new Promise((r) => setTimeout(r, 500))]); // 自動の期限が計算中なら、少しだけ待つ
       const add = Math.max(1, +d.querySelector('#b-q').value || 1);
-      const same = ex || items.find((i) => norm(i.name) === norm(name)), v = cf.values();
+      const hit = found(), same = (ex && items.find((i) => i.id === ex.id)) || hit?.item, v = cf.values(); // 開いているあいだに家族が変えていれば、その品に足す
       stopUi();
-      const rec = barcodeRec({ same, name, code, add, v, B });
-      saveQty(same || null, rec).catch(() => {});
-      opts.onSaved?.({ same: same || null, rec, name, add });
-      toast(`${name} を${rec.location ? `${rec.location}に` : ''}追加しました${B.date && estSrc(B.src) ? `(期限は${tagOf(B.src, B.level)} ${dateJa(B.date)})` : ''}`); resolve(true);
+      added(same || null, recQty(same || null, addRec({ same, name, code: hit && !hit.exact && same.barcode ? '' : code, add, v, B }))); resolve(true); // 書き方だけ違う品に番号がもうあれば、その番号は変えない
     };
   });
 }
@@ -1428,19 +1446,17 @@ const todayStr = () => { const n = new Date(); return `${n.getFullYear()}-${pad2
 const dayNo = (s) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s || ''); return m ? Math.round(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 864e5) : NaN; };
 const plusDays = (s, n) => { const t = new Date((dayNo(s) + n) * 864e5); return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`; };
 const relJa = (date) => { const d = dayNo(date) - dayNo(todayStr()); return d < 0 ? `${-d}日前` : d === 0 ? '今日' : `${d}日後`; };
-const estSrc = (s) => s === '予測' || s === '前回';
+const estSrc = (s) => s === '予測' || s === '前回'; // 品で見るときは optimize.js の isGuess
 const KINDS = ['賞味', '消費'];
 // 予測の段階。shelflife.js が段階を返さない版でも動くよう、level が無ければ conf(≥0.85=high、≥0.6=mid、それ未満=low)から導く
 const LEVELS = ['high', 'mid', 'low'], LVR = { low: 1, mid: 2, high: 3 }, LVN = { high: '予測', mid: '目安', low: 'おおよそ' };
 const STRICT = [['high', 'きびしい', '確信が高いものだけ入れます。外れにくい予測だけです。'], ['mid', 'ふつう', '確信が高いものと、「目安」の予測まで入れます。'], ['low', 'ゆるい', '「おおよそ」の予測まで入れます。短めに見積もった日数で、外れることもあります。']];
 const HOWMANY = { high: '少なめ', mid: '中くらい', low: 'いちばん多い' };
-const COVER = { high: '', mid: '', low: '' }; // 「代表的な食品の約◯割」: shelflife の評価が出たらここに文言を入れる(推測の数字は入れない)
 const lvOf = (r) => (LEVELS.includes(r?.level) ? r.level : r?.conf >= 0.85 ? 'high' : r?.conf >= 0.6 ? 'mid' : 'low');
 const strictLv = () => { try { const v = localStorage.getItem('hs-expstrict'); return LEVELS.includes(v) ? v : 'low'; } catch { return 'low'; } }; // 既定は「ゆるい」
 const lvName = (lv) => LVN[lv] || '予測';
-const tagOf = (src, lv) => (src === '前回' ? '前回から' : lvName(lv || 'high')); // 一覧・おしらせ・各画面の併記
+const tagOf = (src, lv) => (src === '前回' ? '前回から' : lvName(lv || 'high')); // 各画面の併記
 const tagCls = (lv, src) => `auto${src !== '前回' && lv === 'low' ? ' mild' : ''}`;
-const isSoft = (i) => i?.expirySrc === '予測' && i.expiryLevel === 'low'; // 「おおよそ」の予測: 期限切れでも強い警告にしない
 const LOW_NOTE = 'おおよその目安です(短めの日数にしてあります)。表示があればそちらを使ってください。実際の期限と合っている保証はありません。';
 const estNote = (src, lv) => (src === '前回' ? 'パッケージの表示があれば、そちらを使ってください。' : lv === 'low' ? LOW_NOTE : lv === 'mid' ? '目安です。標準的な期間から見積もったもので、パッケージの表示と違うことがあります。表示があればそちらを使ってください。' : '標準的な期間にもとづく目安で、パッケージの表示と同じとは限りません。表示があれば必ずそちらを使ってください。');
 const EXK = ['expiry', 'expiryKind', 'expirySrc', 'expiryLevel', 'expiryFrom', 'expNote']; // 取り込み確認の行の、期限に関する項目
@@ -1470,7 +1486,6 @@ function putExpiry(rec, S) {
   else { rec.expiry = ''; for (const k of ['expiryKind', 'expirySrc', 'expiryLevel', 'expiryFrom']) delete rec[k]; }
   return rec;
 }
-const noExp = (i) => putExpiry({ ...i }, {});
 // 同じバーコード(なければ同名)の過去の品の「買ってから期限まで」の日数。パッケージの表示(手入力・写真)で入れたものだけ
 function prevInterval(name, code) {
   const nn = norm(name); if (!nn && !code) return null;
@@ -1504,7 +1519,7 @@ function xsJudge(old, date) {
 const mkDlg = (id) => { let s = $('#' + id); if (!s) { s = document.createElement('dialog'); s.id = id; s.setAttribute('aria-labelledby', id + '-h'); document.body.append(s); } return s; };
 const fullDate = (s) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s || ''); return m ? `${m[1]}年${+m[2]}月${+m[3]}日` : ''; };
 
-// 期限の入力部品(編集ダイアログと、バーコードの「入力」シートで共通)。S {date, kind, src, from, note, confirmed} を書き換える
+// 期限の入力部品(品のシートと、バーコードの「日付を入力」から開く)。S {date, kind, src, from, note, confirmed} を書き換える
 // o: { p: id の接頭辞, S, info(): {name, category, sub, location}, prev(): 前回の日数, bought(): 購入日, ok: 「合っていた」を出すか, onChange() }
 function expiryEditor(host, o) {
   const { S, p } = o; let flash = '';
@@ -1520,8 +1535,8 @@ function expiryEditor(host, o) {
     host.querySelectorAll('[data-k]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.k === S.kind));
     const when = S.date ? `${dateJa(S.date)}(${relJa(S.date)})` : '';
     q('[data-st]').innerHTML = flash || (!S.date ? 'パッケージに期限が書いてあれば、写真か日付で入れます。書いていなければ「予測で入れる」を使えます。'
-      : S.src === '予測' ? `<span class="${tagCls(S.level)}">${tagOf('予測', S.level)}</span> <b>${when}</b><br>${esc(S.note || '')}。${esc(estNote('予測', S.level))}${S.crit ? `<br><b class="crit">⚠ ${CRIT_NOTE}</b>` : ''}`
-      : S.src === '前回' ? `<span class="auto">前回から</span> <b>${when}</b><br>${esc(S.note || '')}。${esc(estNote('前回'))}`
+      : S.src === '予測' ? `<span class="${tagCls(S.level)}">${tagOf('予測', S.level)}</span> <b>${when}</b><br>${S.note ? `${esc(S.note)}。` : ''}${esc(estNote('予測', S.level))}${S.crit ? `<br><b class="crit">⚠ ${CRIT_NOTE}</b>` : ''}`
+      : S.src === '前回' ? `<span class="auto">前回から</span> <b>${when}</b><br>${S.note ? `${esc(S.note)}。` : ''}${esc(estNote('前回'))}`
       : S.src === '写真' ? '📷 写真から読み取った日付です。' : S.confirmed ? '👍 合っていると確認しました。' : '');
     flash = '';
     const t = todayStr(), w = [];
@@ -1670,12 +1685,12 @@ function expirySheet(file, o) {
   })();
 }
 
-// バーコードの「入力」: 期限を入れる小さなシート(編集ダイアログの期限と同じ部品)。決定で onDone(S)
+// 期限を入れる小さなシート(品のシート・バーコードのフォームから開く)。決定で onDone(S)
 function expiryInputSheet(B, o) {
   const s = mkDlg('exi'); if (s.open) s.close();
   const S = { date: B.date, kind: B.kind, src: B.src, from: B.from, note: B.note, level: B.level || '', confirmed: false };
   s.innerHTML = '<h3 id="exi-h" tabindex="-1">期限を入れる</h3><div id="exi-ed"></div><div class="btns" style="margin-top:12px"><button type="button" class="b" data-x>やめる</button><button type="button" class="b p grow" data-ok>決定</button></div>';
-  const ed = expiryEditor(s.querySelector('#exi-ed'), { p: 'x-', S, info: o.info, prev: () => prevInterval(o.info().name, o.code) });
+  const ed = expiryEditor(s.querySelector('#exi-ed'), { p: 'x-', S, ok: o.ok, bought: o.bought, info: o.info, prev: () => prevInterval(o.info().name, o.code) });
   s.onclick = (e) => { const b = e.target.closest('button'); if (!b) return; if (b.dataset.x !== undefined) s.close(); else if (b.dataset.ok !== undefined) { const r = { ...S }; s.close(); o.onDone(r); } };
   s.onclose = () => { if (!s.open) o.from?.focus?.({ preventScroll: true }); };
   s.showModal(); ed.warm(); s.querySelector('#exi-h').focus({ preventScroll: true });
@@ -1684,8 +1699,6 @@ function expiryInputSheet(B, o) {
 // ---------- 期限をまとめて入れる(棚卸し・一括予測・期限だけ撮って追加) ----------
 // f: 絞り込み { loc, cat }(未指定=絞らない。'' は「なし」の品)。対象は needsExp の品(在庫があり、期限が空で、期限のある種類)
 const expTargets = (f = {}) => items.map((i) => infoOf(i, Date.now())).filter((x) => needsExp(x) && (f.loc === undefined || x.loc === f.loc) && (f.cat === undefined || x.cat === f.cat));
-const ctxFilter = () => ({ ...(addCtx.location ? { loc: addCtx.location } : {}), ...(addCtx.category ? { cat: addCtx.category } : {}) }); // 追加先で選んだ場所・分類
-const ctxLabel = () => [addCtx.location, addCtx.category].filter(Boolean).join('・');
 const infoFor = (x) => ({ name: x.i.name, category: x.cat, sub: x.sub, location: x.loc });
 const afterFocus = (el) => () => el?.isConnected && el.focus?.({ preventScroll: true });
 const kindChips = () => `<div class="chips ek" role="group" aria-label="期限の種類">${KINDS.map((k) => `<button type="button" class="chip" data-k="${k}" aria-pressed="false">${k}期限</button>`).join('')}</div>`;
@@ -1711,7 +1724,7 @@ async function expiryRound(f = {}) {
     d.innerHTML = `<div class="xrh"><h3 id="exr-h" tabindex="-1">期限をまとめて入れる</h3><span class="xrp" aria-label="${n}品め、全部で${total}品">${n}/${total}</span></div>
       <div class="xrbar" role="progressbar" aria-label="進み具合" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${pos}"><i style="width:${Math.round((pos / total) * 100)}%"></i></div>
       ${tag ? `<p class="sub" style="margin:4px 0">対象: ${esc(tag)}</p>` : ''}<div class="xrm sub" role="status">${esc(msg)}</div>
-      <div class="card xrit"><div class="xrn" id="xr-nm" tabindex="-1">${esc(i.name)}</div><div class="sub">${x.li.name ? `${x.li.icon} ${esc(x.li.name)}` : '置き場所なし'} ・ ${x.ci.icon} ${esc(x.sub || x.ci.name || '未分類')} ・ 残り${i.qty}個</div></div>
+      <div class="card xrit"><div class="xrn" id="xr-nm" tabindex="-1">${esc(i.name)}</div><div class="sub">${esc(x.li.name || '置き場所なし')} ・ ${esc(x.sub || x.ci.name || '未分類')} ・ 残り${esc(i.qty)}個</div></div>
       <div class="xrg"><label class="b filebtn xrb"><span class="xri" aria-hidden="true">📷</span>期限を撮る<input type="file" accept="image/*" capture="environment" class="vh" data-ph></label>
       <button type="button" class="b xrb" data-a="pred" ${r ? '' : 'disabled'}><span class="xri" aria-hidden="true">🔮</span>予測を使う<small>${r ? `${tagOf('予測', r.level)} ${dateJa(r.date)}` : 'この品は予測できません'}</small></button>
       <button type="button" class="b xrb" data-a="inp" aria-expanded="${inp}"><span class="xri" aria-hidden="true">⌨</span>日付を入力</button>
@@ -1729,8 +1742,8 @@ async function expiryRound(f = {}) {
     const ok = d.querySelector('[data-a=iok]'); if (ok) { ok.disabled = !sel.date; ok.textContent = sel.date ? `この日付で入れる ・ ${fullDate(sel.date)}` : 'この日付で入れる'; }
   };
   const next = (i, S) => { // S あり=期限を保存して進む / なし=スキップ
-    hist.push({ pos, old: S ? i : null });
-    if (S) { save(putExpiry({ ...i }, S)).catch(() => {}); put++; msg = `「${i.name}」に期限を入れました(${dateJa(S.date)})`; } else { skip++; msg = `「${i.name}」はスキップしました`; }
+    hist.push({ pos, ops: S ? change(i.id, (x) => putExpiry(x, S)) : null });
+    if (S) { put++; msg = `「${i.name}」に期限を入れました(${dateJa(S.date)})`; } else { skip++; msg = `「${i.name}」はスキップしました`; }
     pos++; inp = false; sel = { date: '', kind: '' }; draw();
   };
   d.onclick = (e) => {
@@ -1738,7 +1751,7 @@ async function expiryRound(f = {}) {
     if (b.dataset.x !== undefined) return d.close();
     if (b.dataset.k) { sel.kind = sel.kind === b.dataset.k ? '' : b.dataset.k; return markIn(); }
     const a = b.dataset.a, i = cur();
-    if (a === 'back') { const h = hist.pop(); if (!h) return; if (h.old) { save(h.old).catch(() => {}); put--; } else skip--; pos = h.pos; msg = 'ひとつ前にもどしました'; inp = false; return draw(); }
+    if (a === 'back') { const h = hist.pop(); if (!h) return; if (h.ops) { undoAll(h.ops).catch(() => {}); put--; } else skip--; pos = h.pos; msg = 'ひとつ前にもどしました'; inp = false; return draw(); }
     if (!i) return;
     if (a === 'skip') return next(i, null);
     if (a === 'inp') { inp = !inp; d.dataset.keep = '1'; return draw(); }
@@ -1780,14 +1793,13 @@ async function bulkExpiry(f = {}) {
     if (b.dataset.x !== undefined) return d.close();
     if (b.dataset.lv) { lvl = b.dataset.lv; draw(); return d.querySelector(`[data-lv="${lvl}"]`)?.focus({ preventScroll: true }); }
     if (b.dataset.ok === undefined) return;
-    const olds = [], recs = [];
+    const ops = [];
     for (const o of all.filter((o) => LVR[o.r.level] >= LVR[lvl] && !off.has(o.x.i.id))) {
       const cur = items.find((i) => i.id === o.x.i.id); if (!cur || cur.expiry) continue; // 画面を開いている間に、他の人が期限を入れた品は触らない
-      olds.push(cur); recs.push(putExpiry({ ...cur }, { date: o.r.date, kind: o.r.kind, src: '予測', level: o.r.level, from: todayStr() }));
+      ops.push(...change(cur.id, (x) => putExpiry(x, { date: o.r.date, kind: o.r.kind, src: '予測', level: o.r.level, from: todayStr() })));
     }
-    d.close(); if (!recs.length) return toast('入れる品がありませんでした');
-    Promise.all(recs.map((r) => save(r))).catch(() => {});
-    toast(`${recs.length}品に予測の期限を入れました`, async () => { for (const o of olds) await save(o); });
+    d.close(); if (!ops.length) return toast('入れる品がありませんでした');
+    toast(`${ops.length}品に予測の期限を入れました`, () => undoAll(ops));
   };
   d.onchange = (e) => { const id = e.target.dataset?.id; if (id === undefined) return; e.target.checked ? off.delete(id) : off.add(id); const n = all.filter((o) => LVR[o.r.level] >= LVR[lvl] && !off.has(o.x.i.id)).length, ok = d.querySelector('[data-ok]'); ok.disabled = !n; ok.textContent = `この内容で入れる(${n}件)`; };
   d.onclose = () => { if (!d.open) afterFocus(origin)(); };
@@ -1839,9 +1851,9 @@ function shotAdd() {
     const S = { date: st.date, kind: st.kind, src: '写真', from: todayStr() }, it = itemOf(), nm = st.name.trim();
     if (it) { if (it.expiry && estSrc(it.expirySrc)) xsJudge(it, st.date); const rec = putExpiry({ ...it }, S); save(rec).catch(() => {}); st.saved = { old: it, rec }; }
     else if (nm) {
-      const e = rowEff({ name: nm }), ex = items.find((x) => norm(x.name) === norm(nm));
+      const e = rowEff({ name: nm }), ex = findSame(items, nm)?.item;
       if (ex) { const rec = putExpiry({ ...ex }, S); save(rec).catch(() => {}); st.saved = { old: ex, rec }; }
-      else { const rec = putExpiry({ id: newId(), name: nm, qty: 1, category: e.category, ...(e.sub ? { sub: e.sub } : {}), location: e.location, minQty: 0, buyQty: 1, source: 'manual', ...(st.code ? { barcode: st.code } : {}), ...(e.auto ? { auto: true } : {}) }, S); saveQty(null, rec).catch(() => {}); st.saved = { old: null, rec }; created = true; }
+      else { const rec = putExpiry({ id: newId(), name: nm, qty: 1, category: e.category, ...(e.sub ? { sub: e.sub } : {}), location: e.location, minQty: 0, buyQty: 1, source: 'manual', ...(st.code ? { barcode: st.code } : {}), ...(e.auto ? { auto: true } : {}) }, S); const r1 = recQty(null, rec); save(r1).catch(() => {}); st.saved = { old: null, rec: r1 }; created = true; }
     } else return;
     made++; view('c');
   };
@@ -1854,7 +1866,7 @@ function shotAdd() {
     if (a === 'again') return view('a');
     if (a === 'save') return save1();
     if (a === 'next') return view('a');
-    if (a === 'undo') { const sv = st.saved; if (sv.old) save(sv.old).catch(() => {}); else store.remove(sv.rec.id).catch(() => {}); made--; toast('元に戻しました'); return view('b'); }
+    if (a === 'undo') { const sv = st.saved; undoOp({ before: sv.old, after: sv.rec }).catch(() => {}); made--; toast('元に戻しました'); return view('b'); }
     if (a === 'bc') { // バーコードで品を決める(読み取りの部品 scan は、このダイアログの中で動く)
       const code = await scan(d); if (!d.open) return;
       view('b'); if (!code) return;
@@ -1869,7 +1881,7 @@ function shotAdd() {
   };
   d.oninput = (e) => {
     if (e.target.id !== 'exf-n') return;
-    st.name = e.target.value; const m = items.find((i) => st.name.trim() && norm(i.name) === norm(st.name)); st.item = m ? m.id : null; paintB();
+    st.name = e.target.value; const m = findSame(items, st.name)?.item; st.item = m ? m.id : null; paintB();
   };
   d.onkeydown = (e) => { if (e.key === 'Enter' && e.target.id === 'exf-n') { e.preventDefault(); const sv = d.querySelector('[data-a=save]'); if (sv && !sv.disabled) sv.click(); } };
   d.onchange = (e) => {
@@ -1881,137 +1893,165 @@ function shotAdd() {
   view('a'); if (!d.open) d.showModal();
 }
 
-// ---------- 編集 ----------
-// focus='q' なら数量欄にカーソルを置く。新規は名前欄、編集は何も置かない(キーボードを出さない)
-// 新規のときは上に追加先バーを出し、場所・分類は 手で選んだ値 > 追加先 > 自動分類 の順で決める
-// 「くわしく設定」の中は、まとまりごと(data-grp)に分けてある: class=分類・置き場所 / stock=買い足し / expiry=期限
-function editDialog(it, memo, focus) {
-  ctxHook = null; const d = $('#dlg'); const x = it || { name: '', qty: 1, minQty: 0, buyQty: 1, category: '', location: '', expiry: '', source: 'manual' };
-  const xc = canonCategory(x.category, guessClass(x.name).category), xl = canonLocation(x.location, x.name); // 古い版の名前は新体系の名前で表示(保存すると新しい名前になる)
-  d.innerHTML = `<form id="f-form" autocomplete="off"><h3 id="dlg-h" ${it ? 'tabindex="-1" autofocus' : ''}>${it ? '編集' : '追加'}</h3>${memo ? `<p class="sub">読み取り結果(参考): <br>${esc(memo.slice(0, 200))}</p>` : ''}${it ? '' : acb()}
-  <label for="f-n">名前</label><input id="f-n" ${it ? '' : 'autofocus list="f-names"'} enterkeyhint="done" autocorrect="off" value="${esc(x.name)}">${it ? '' : `<datalist id="f-names">${items.map((i) => `<option value="${esc(i.name)}">`).join('')}</datalist>`}
-  <div class="sub" id="f-dup" role="status"></div>
-  <label for="f-q">数量</label><div class="row" style="flex-wrap:wrap"><button type="button" class="b" id="f-qm" tabindex="-1" aria-label="1つ減らす">−</button><input id="f-q" type="number" inputmode="numeric" enterkeyhint="done" min="0" value="${x.qty}" style="text-align:center;font-size:20px;font-weight:700"><button type="button" class="b" id="f-qp" tabindex="-1" aria-label="1つ増やす">＋</button></div>
-  <details class="more"><summary id="f-sum"></summary>
-  <div data-grp="class"><div class="grid2"><div><label for="f-c">カテゴリ</label><select id="f-c"></select></div><div><label for="f-s">小分類</label><select id="f-s"></select></div><div><label for="f-l">置き場所</label><select id="f-l"></select></div></div><div class="sub" id="f-h" role="status"></div></div>
-  <div data-grp="stock" class="grid2"><div><label for="f-m">買い足しライン(この数になったら買い物リストに出す)</label><input id="f-m" type="number" inputmode="numeric" min="0" value="${x.minQty || 0}"></div>
-  <div><label for="f-b">買うときの個数</label><input id="f-b" type="number" inputmode="numeric" min="1" value="${x.buyQty || 1}"></div></div>
-  <label class="nbuy"><input type="checkbox" id="f-nb"${isNoBuy(x) ? ' checked' : ''}> なくなっても買い物リストに出さない(ラインが0のとき)</label>
-  <div data-grp="expiry" id="f-ex"></div></details>
-  <div class="btns" style="margin-top:12px">${it ? '' : '<button type="button" class="b" id="again" style="order:2">続けて追加</button>'}<button type="submit" class="b p grow" id="ok" style="order:3">${it ? '保存' : '追加'}</button><button type="button" class="b" id="cx" style="order:1">やめる</button></div>
-  ${it ? '<div class="danger"><button type="button" class="b d" id="del" style="width:100%">この品目を削除</button></div>' : ''}</form>`; // Tab順は 続けて追加→追加→やめる(見た目は やめる・続けて追加・追加)
-  const fC = $('#f-c'), fS = $('#f-s'), fL = $('#f-l');
-  const S = { date: x.expiry || '', kind: x.expiryKind || '', src: x.expirySrc || '', from: x.expiryFrom || '', note: '', level: x.expirySrc === '予測' ? x.expiryLevel || 'high' : '', confirmed: false }; // 期限の状態(出どころつき。level=予測の段階)
-  const sum = () => { // 追加先で決めた分は上のバーに出ているので、ここには入れない
-    const sr = cf?.values().src || {}, t = [+$('#f-m').value ? `${$('#f-m').value}以下で買い足し` : '', S.date ? `期限 ${dateJa(S.date)}${estSrc(S.src) ? `(${tagOf(S.src, S.level)})` : ''}` : '', sr.c === 'ctx' ? '' : fC.value, sr.s === 'ctx' ? '' : fS.value, sr.l === 'ctx' ? '' : fL.value].filter(Boolean).join(' ・ ');
-    $('#f-sum').textContent = `くわしく設定${t ? `(${t})` : ''}`;
+// ---------- 品のシート(下から出る。変えたらその場で保存する) ----------
+let sheet = null; // { id, paint(): 家族の更新を映す, flush(): 入力中の欄を保存する }
+function itemSheet(it0, toQty) {
+  const d = $('#dlg'), id = it0.id, cur = () => items.find((x) => x.id === id); let msg = '';
+  // このシートでの操作 [{before, after}]。「元に戻す」で新しい順に1つずつ戻る。量を変えた操作は、閉じたあとも行の「元に戻す」で戻せる
+  // (行の記録は入れ替える。前の「なくなった」を残すと、量を選び直したあとに戻したとき、数が増えてしまう)
+  const ops = [], amount = (o) => !o.after || o.before.qty !== o.after.qty || o.before.lv !== o.after.lv;
+  const toRow = () => { const a = ops.filter(amount); a.length ? rowDone.set(id, a) : rowDone.delete(id); };
+  const note = (o) => { ops.push({ ...o, early: earlyUse([o.before]).length > 0 }); if (amount(o)) toRow(); };
+  d.innerHTML = `<div class="shh"><h3 id="dlg-h" tabindex="-1" autofocus class="grow"><button type="button" id="s-nm"></button></h3><input id="f-n" class="grow" aria-label="名前" autocomplete="off" autocorrect="off" enterkeyhint="done" hidden><button type="button" class="b" id="cx">閉じる</button></div>
+  <div class="lv3" id="s-lv" role="group" aria-label="いまの量"><button type="button" data-lv="ok">ある</button><button type="button" data-lv="low">少ない</button><button type="button" data-lv="none">ない</button></div>
+  <div class="smsg"><span id="s-msg" role="status"></span><button type="button" class="link" id="s-undo" hidden>元に戻す</button></div>
+  <label class="shr swl"><span class="grow">数をかぞえる</span><input type="checkbox" id="s-cnt"></label>
+  <div class="shr" id="s-qr"><label class="k" for="f-q">いまの数</label><div class="row grow"><button type="button" class="b" id="f-qm" aria-label="1つ減らす">−</button><input id="f-q" type="number" inputmode="numeric" enterkeyhint="done" min="0"><button type="button" class="b" id="f-qp" aria-label="1つ増やす">＋</button></div></div>
+  <div class="shr"><span class="k">期限</span><span class="grow" id="s-exp"></span><button type="button" class="b" id="s-expb"></button></div>
+  <div class="shr"><label class="k" for="f-l">置き場所</label><select id="f-l" class="grow"></select></div>
+  <div class="shr" id="s-lnr" hidden><label class="k" for="s-ln">場所の名前</label><input id="s-ln" class="grow" maxlength="20" placeholder="例: 物置" autocomplete="off" enterkeyhint="done"></div>
+  <label class="shr swl"><span class="grow">買い物に入れる</span><input type="checkbox" id="s-want"></label>
+  <details class="more" id="s-more"><summary>くわしく</summary>
+  <label for="f-m">残りがこの数になったら、買い物に入れる(0なら、なくなったとき)</label><input id="f-m" type="number" inputmode="numeric" enterkeyhint="done" min="0">
+  <label for="f-b">1回に買う数</label><input id="f-b" type="number" inputmode="numeric" enterkeyhint="done" min="1">
+  <div class="grid2"><div><label for="f-c">分類</label><select id="f-c"></select></div><div><label for="f-s">細かい分類</label><select id="f-s"></select></div></div>
+  <label class="swl"><span class="grow">もう買わない<br><span class="sub">なくなっても、買い物に出しません</span></span><input type="checkbox" id="f-nb"></label>
+  <p class="sub" id="f-dup"></p>
+  <div class="danger"><button type="button" class="b d wide" id="del">この品を消す</button></div></details>`;
+  // 変更を1つ保存する。fn(いまの品) → 変えた品
+  const put = (fn, m = '保存しました', opts) => {
+    const i = cur(); if (!i) return;
+    const next = fn({ ...i }), after = (+next.qty || 0) !== (+i.qty || 0) ? recQty(i, next, opts) : next;
+    note({ before: i, after }); msg = m; save(after).catch(() => {}); paint();
   };
-  const cf = classForm({ fC, fS, fL, getName: () => $('#f-n').value, id: x.id, init: { category: xc, sub: x.sub, location: xl, auto: x.auto }, useCtx: !it, onChange: () => { $('#f-h').textContent = cf.hint(); sum(); } });
-  const ed = expiryEditor($('#f-ex'), { p: 'f-', S, ok: true, info: () => ({ name: $('#f-n').value, category: fC.value, sub: fS.value, location: fL.value }), bought: () => x.boughtAt || '', prev: () => prevInterval($('#f-n').value, canonCode(x.barcode || '')), onChange: sum });
-  $('#f-form > details.more').addEventListener('toggle', (e) => { if (e.target.open) ed.warm(); });
-  if (!it && autoExp()) setTimeout(() => loadSL().catch(() => {}), 400); // 保存時の自動予測のために先に読んでおく
-  const dupOf = () => (it ? null : items.find((i) => norm(i.name) === norm($('#f-n').value) && $('#f-n').value.trim()));
-  const suggest = () => {
-    cf.recompute();
-    const ex = dupOf();
-    $('#f-dup').innerHTML = ex ? `${esc(`「${ex.name}」は登録済みです(いま ${ex.qty})。追加すると数量が足されます(場所・分類はそのまま)。`)}${noteHtml(addNote(ex))}` : esc(lastLine(it));
-    $('#ok').textContent = ex ? '数量を足す' : it ? '保存' : '追加';
+  const sel = (el, list, v, mk = (a) => `<option value="">決めていない</option>${a.map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join('')}`) => { setHtml(el, mk(!v || list.includes(v) ? list : [...list, v], v)); el.value = v || ''; };
+  const fields = { 'f-n': (i) => i.name, 'f-q': (i) => i.qty, 'f-m': (i) => +i.minQty || 0, 'f-b': (i) => +i.buyQty || 1 };
+  const paint = () => {
+    const i = cur(); if (!i) { if (d.open && d.dataset.kind === 'sheet') { sheet = null; d.close(); toast('この品は、家族が消しました'); } return; }
+    setHtml($('#s-nm'), `${esc(i.name)} <span class="pen" aria-hidden="true">✎</span>`); $('#s-nm').setAttribute('aria-label', `${i.name}。押すと名前を直せます`); $('#s-qr').hidden = !isCounted(i);
+    const st = stateOf(i); d.querySelectorAll('[data-lv]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.lv === st));
+    $('#s-msg').textContent = msg; $('#s-undo').hidden = !ops.length;
+    const g = isGuess(i), days = expiryDays(i);
+    setHtml($('#s-exp'), !i.expiry ? '<span class="sub">入れていません</span>' : g ? `<span class="auto">予測</span> ${dateJa(i.expiry)}ごろ<br><span class="sub">箱に書いてある期限があれば、そちらが正しいです</span>` : `<b>${dateJa(i.expiry)}</b>${days === null ? '' : `<br><span class="${days < 0 ? 'red' : days <= EXPIRY_DAYS ? 'amb' : 'sub'}">${dueText(days)}</span>`}`);
+    $('#s-expb').textContent = i.expiry ? '直す' : '入れる';
+    const loc = canonLocation(i.location, i.name), cat = canonCategory(i.category, guessClass(i.name).category);
+    if ($('#s-lnr').hidden) sel($('#f-l'), locationOptions(items), loc, (a, v) => locHtml(a, v).replace('未設定', '決めていない') + '<option value="__new">ほかの場所を書く…</option>');
+    sel($('#f-c'), categoryOptions(items), cat); sel($('#f-s'), subOptions(cat, items), i.sub || '');
+    $('#s-want').checked = onList(i); $('#s-cnt').checked = isCounted(i); $('#f-nb').checked = isNoBuy(i);
+    for (const [k, f] of Object.entries(fields)) { const e = $(`#${k}`); if (document.activeElement === e && e.value !== e.dataset.v) continue; e.value = e.dataset.v = String(f(i)); } // 入力中の欄は書き換えない
+    $('#f-dup').textContent = lastLine(i);
   };
-  $('#f-n').oninput = () => { suggest(); ed.paint(); }; suggest();
-  if (!it) ctxHook = suggest; // 追加先が変わったら、名前から決めた分を計算し直す
-  $('#f-m').oninput = sum;
-  const step = (n) => { const q = $('#f-q'); q.value = Math.max(0, (+q.value || 0) + n); };
+  // 名前・数の欄は、確定したとき(欄を離れる・Enter・閉じる)に1回だけ保存する
+  const commit = (k) => {
+    const e = $(`#${k}`); if (!e || e.value === e.dataset.v) return;
+    const v = e.value.trim(), n = Math.max(k === 'f-b' ? 1 : 0, Math.round(+v) || 0);
+    if (k === 'f-n' ? !v : v === '') { e.value = e.dataset.v; return; } // 空にしただけなら元に戻す
+    e.value = e.dataset.v = k === 'f-n' ? v : String(n);
+    if (k === 'f-n') put((i) => ({ ...i, name: v }), '名前を変えました');
+    else if (k === 'f-q') put((i) => ({ ...i, qty: n }), '数を変えました', { keepNoBuy: true });
+    else put((i) => ({ ...i, [k === 'f-m' ? 'minQty' : 'buyQty']: n }));
+  };
+  for (const k of Object.keys(fields)) { $(`#${k}`).onchange = () => commit(k); $(`#${k}`).onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(k); e.target.blur(); } }; }
+  // 名前: 見出しを押すと、その場で入力欄に変わる。離れたら見出しに戻る
+  $('#s-nm').onclick = () => { $('#dlg-h').hidden = true; $('#f-n').hidden = false; $('#f-n').focus(); };
+  $('#f-n').onblur = () => { commit('f-n'); $('#f-n').hidden = true; $('#dlg-h').hidden = false; };
+  const step = (n) => { commit('f-q'); const i = cur(), qty = Math.max(0, (+i.qty || 0) + n); if (qty !== +i.qty) put((x) => ({ ...x, qty }), '数を変えました', { keepNoBuy: true }); };
   $('#f-qm').onclick = () => step(-1); $('#f-qp').onclick = () => step(1);
-  $('#cx').onclick = () => d.close();
-  $('#del')?.addEventListener('click', () => { d.close(); store.remove(it.id).catch((e) => toast(`削除できませんでした: ${e.code || e.message}`)); toast(`「${it.name}」を削除しました`, () => save(it)); });
-  let busy = false;
-  const submit = async (again) => {
-    const name = $('#f-n').value.trim(); if (!name) { toast('名前を入れてください'); $('#f-n').focus(); return; }
-    if (busy) return; busy = true;
-    const qty = +$('#f-q').value || 0, ex = dupOf(), v = cf.values(); let wh = '', auto = null, undo = null;
-    // 新しい品で期限が空なら、自動予測が有効なとき予測を入れる(設定した「きびしさ」まで。読み込めなくても保存は進む)
-    if (!it && !S.date && autoExp() && !(ex && ex.expiry && ex.qty > 0)) {
-      const pi = { name, category: v.category, sub: v.sub, location: v.location }, r = autoPred(SL ? predictNow(pi) : await predictSafe(pi));
-      if (r) { Object.assign(S, { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() }); auto = r; }
-    }
-    if (ex) { // 同名の品は数量を足す(場所・分類は変えない)。期限は、この画面で入れた/自動で入れたときだけ更新する
-      const next = { ...ex, qty: ex.qty + qty };
-      if (S.date) { if (S.src === '手入力' || S.src === '写真') xsJudge(ex, S.date); putExpiry(next, S); }
-      saveQty(ex, next).catch(() => {}); if (auto) undo = () => save(ex);
-    } else {
-      const rec = { ...x, name, qty, minQty: +$('#f-m').value || 0, buyQty: +$('#f-b').value || 1, category: v.category, location: v.location };
-      if ($('#f-nb').checked) rec.noBuy = { t: Date.now() }; else delete rec.noBuy;
-      putExpiry(rec, S);
-      if (it && estSrc(it.expirySrc)) { if (S.confirmed) xsJudge(it, null); else if (S.date && (S.src === '手入力' || S.src === '写真')) xsJudge(it, S.date); } // 予測の的中率の記録
-      if (v.sub) rec.sub = v.sub; else delete rec.sub;
-      if (v.auto) rec.auto = true; else delete rec.auto; // 自動の候補をそのまま使った場合だけ「自動」の印(手で選んだ値・追加先の値には付けない)
-      if (!it && auto) rec.id = newId();
-      saveQty(it || null, rec, { keepNoBuy: true }).catch(() => {}); // 送信は待たない(オフラインでも閉じる)。失敗は toast で知らせる
-      wh = rec.location; if (!it && auto) undo = () => store.remove(rec.id);
-    }
-    const note = auto ? `(期限は${tagOf('予測', auto.level)} ${dateJa(auto.date)})` : '';
-    toast((it ? `「${name}」を保存しました` : ex ? `「${name}」に ${qty} 足しました${ex.location ? `(${canonLocation(ex.location, ex.name)})` : ''}` : `「${name}」を${wh ? `${wh}に` : ''}追加しました`) + note, undo);
-    busy = false;
-    if (again) { editDialog(); $('#f-n').focus(); } else d.close();
+  $('#s-lv').onclick = (e) => {
+    const s = e.target.closest('[data-lv]')?.dataset.lv, i = cur(); if (!s || !i || stateOf(i) === s) return;
+    const label = { ok: '「ある」にしました', low: '「少ない」にしました', none: '「ない」にしました' }[s];
+    put((x) => {
+      const r = setLevel(x, s);
+      if (x.qty <= 0 && expiryDays(x) < 0 && !(Date.now() - zeroedAt.get(id) < 60000)) putExpiry(r, {}); // 前の品の古い期限は持ち越さない(押し間違いを戻したときは残す)
+      return r;
+    }, label, { skip: s !== 'none' }); // 「ある/少ない」は数の言い直しなので、買った・使ったの記録には入れない
+    if (s === 'none') zeroedAt.set(id, Date.now());
+    if (s !== 'ok' && onList(cur())) msg += '。買い物に入れました'; paint(); render();
   };
-  $('#f-form').onsubmit = (e) => { e.preventDefault(); submit(false); };
-  $('#again')?.addEventListener('click', () => submit(true));
-  openDlg('edit');
-  if (focus === 'q') { const q = $('#f-q'); q.focus(); q.select(); }
+  $('#s-undo').onclick = () => { const o = ops.pop(); if (!o) return; msg = '元に戻しました'; if (amount(o)) toRow(); undoOp(o).catch(() => {}); paint(); };
+  $('#s-want').onchange = (e) => {
+    const i = cur(); if (!i) return;
+    if (e.target.checked) return put(wantRec, '買い物に入れました');
+    if (memoOnly(i)) sheet = null; // 品ごと消えるので、先に閉じる
+    const o = offList(i); msg = '今回だけ、買い物から外しました';
+    if (!o.after) { d.close(); toast(`「${i.name}」を買い物から外しました`, () => undoOp(o)); } else { note(o); paint(); render(); }
+  };
+  $('#s-cnt').onchange = (e) => { const on = e.target.checked; put((i) => ({ ...i, cnt: on }), on ? '数をかぞえます' : '数をかぞえません'); };
+  $('#f-nb').onchange = (e) => { const on = e.target.checked; put((i) => { if (on) return stopBuying(i); delete i.noBuy; return i; }, on ? '買い物に出さないようにしました' : 'なくなったら買い物に出します'); };
+  const noAuto = (i) => { delete i.auto; return i; }; // 手で選んだら「自動」の印を外す
+  $('#f-c').onchange = (e) => { const v = e.target.value; put((i) => { delete i.sub; return noAuto({ ...i, category: v }); }); };
+  $('#f-s').onchange = (e) => { const v = e.target.value; put((i) => { if (v) i.sub = v; else delete i.sub; return noAuto({ ...i, category: $('#f-c').value }); }); };
+  $('#f-l').onchange = (e) => { const v = e.target.value; $('#s-lnr').hidden = v !== '__new'; if (v === '__new') $('#s-ln').focus(); else put((i) => noAuto({ ...i, location: v }), v ? `${v}に移しました` : '場所を空にしました'); };
+  const newLoc = () => { const v = $('#s-ln').value.trim(); if ($('#s-lnr').hidden || !v) return; $('#s-lnr').hidden = true; $('#s-ln').value = ''; put((i) => noAuto({ ...i, location: v }), `${v}に移しました`); };
+  $('#s-ln').onchange = newLoc; $('#s-ln').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); newLoc(); } };
+  $('#s-expb').onclick = () => {
+    const i = cur(); if (!i) return;
+    const B = { date: i.expiry || '', kind: i.expiryKind || '', src: i.expirySrc || '', from: i.expiryFrom || '', note: '', level: i.expirySrc === '予測' ? i.expiryLevel || 'high' : '' };
+    expiryInputSheet(B, { ok: true, bought: () => i.boughtAt || '', code: canonCode(i.barcode || ''), from: $('#s-expb'), info: () => { const x = infoOf(cur() || i); return infoFor(x); }, onDone: (S) => {
+      const c = cur(); if (!c || (S.date === (c.expiry || '') && S.src === (c.expirySrc || '') && S.kind === (c.expiryKind || ''))) return;
+      if (S.confirmed) xsJudge(c, null); else if (S.date && (S.src === '手入力' || S.src === '写真')) xsJudge(c, S.date); // 予測の的中率の記録
+      put((x) => putExpiry(x, S), S.date ? '期限を入れました' : '期限を消しました');
+    } });
+  };
+  $('#del').onclick = () => { const i = cur(); sheet = null; d.close(); if (i) removeItem(i); };
+  $('#cx').onclick = () => d.close();
+  sheet = { id, paint, flush: () => { Object.keys(fields).forEach(commit); newLoc(); } };
+  paint(); openDlg('sheet');
+  if (toQty && !$('#s-qr').hidden) $('#f-q').focus(); else $('#dlg-h').focus({ preventScroll: true });
 }
 
 // ---------- ダイアログ共通 ----------
-// 閉じたら開いた元の要素へフォーカスを戻す。短い入力ダイアログ(edit)は、まだ何も入力していなければ外側タップで閉じる
-const dlg = $('#dlg'); let dlgOrigin = null, dlgDirty = false;
+// 閉じたら開いた元の要素へフォーカスを戻す。品のシートは、外側を押すと閉じる(変更は保存済み)
+const dlg = $('#dlg'); let dlgOrigin = null;
 function openDlg(kind) {
-  if (!dlg.open) { const a = document.activeElement; dlgOrigin = a && a !== document.body ? { el: a, id: a.closest?.('.it')?.dataset.id, sel: a.matches?.('[data-q]') ? '[data-q]' : '[data-edit]' } : null; }
-  dlg.dataset.kind = kind; dlgDirty = false; dlg.setAttribute('aria-labelledby', 'dlg-h');
+  if (!dlg.open) { const a = document.activeElement; dlgOrigin = a && a !== document.body ? { el: a, id: a.closest?.('.it')?.dataset.id, sel: '[data-edit]' } : null; }
+  dlg.dataset.kind = kind; dlg.setAttribute('aria-labelledby', 'dlg-h');
   if (!dlg.open) dlg.showModal();
 }
-dlg.addEventListener('input', () => (dlgDirty = true));
 dlg.addEventListener('click', (e) => {
-  if (e.target !== dlg || dlg.dataset.kind !== 'edit' || dlgDirty) return;
+  if (e.target !== dlg || dlg.dataset.kind !== 'sheet') return;
   const r = dlg.getBoundingClientRect();
   if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dlg.close();
 });
 dlg.addEventListener('close', () => {
   if (dlg.dataset.kind === 'review') { readCancel?.(); resetReview(); } // 写真(ObjectURL)をここで手放す
-  if (['edit', 'barcode', 'review'].includes(dlg.dataset.kind)) endCtx(); // 追加が終わったので、固定でなければ追加先を「おまかせ」に戻す
+  if (!dlg.open) { sheet?.flush(); sheet = null; ses = null; } // 閉じてすぐ次の画面を開いたときは、そちらの記録を消さない
+  if (['name', 'barcode', 'review'].includes(dlg.dataset.kind)) endCtx(); // 追加が終わったので、「次からも同じ」でなければ、入れる場所を自動に戻す
   const o = dlgOrigin; dlgOrigin = null; if (!o) return;
   (o.el.isConnected ? o.el : o.id && document.querySelector(`.it[data-id="${o.id}"] ${o.sel}`))?.focus?.({ preventScroll: true });
 });
 // キーボード(PC): / で検索、n で追加
 document.addEventListener('keydown', (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey || dlg.open || e.target.matches?.('input,textarea,select,[contenteditable]') || !state.household) return;
-  if (e.key === '/') { e.preventDefault(); if (tab !== 'stock') { tab = 'stock'; render(); } $('#q')?.focus(); }
-  else if (e.key === 'n') { e.preventDefault(); editDialog(); }
+  if (e.key === '/') { e.preventDefault(); go('stock'); $('#q')?.focus(); }
+  else if (e.key === 'n') { e.preventDefault(); nameDialog(); }
 });
 
 // ---------- 起動 ----------
-document.querySelectorAll('#tabs [data-tab]').forEach((b) => (b.onclick = () => { if (tab !== b.dataset.tab) { shopDone.clear(); scrollTo(0, 0); } if (tab === 'import' && b.dataset.tab !== 'import') endCtx(); tab = b.dataset.tab; render(); }));
-$('#addnav').onclick = () => state.household && editDialog();
+document.querySelectorAll('#tabs [data-tab]').forEach((b) => (b.onclick = () => go(b.dataset.tab)));
+$('#addnav').onclick = () => state.household && loaded && barcodeAdd();
 // 数量などの数字欄は、タップしたら全選択(そのまま打てば置き換わる)
 document.addEventListener('focusin', (e) => { if (e.target.matches?.('input[type=number]')) try { e.target.select(); } catch {} });
-renderBars(); // 固定していた追加先があれば、ナビの＋の読み上げに反映
 (async () => {
   store = await createStore();
-  let curHid = null;
   await store.init((s) => {
-    // すでに家がある人が別の家の誘いリンクで開いたら、参加の欄がある家族タブを出す
+    // すでに家がある人が別の家の誘いリンクで開いたら、参加の欄がある設定を出す
     if (!state.household && s.household && JOIN && JOIN !== s.household.id) tab = 'family';
     state = s; unsub?.(); unsub = null;
     const hid = s.household?.id ?? null; if (hid !== layoutHid) startLayout(hid);
-    if (hid !== curHid) { curHid = hid; items = []; lastSig = ''; shopDone.clear(); loaded = false; if ($('#dlg').open) $('#dlg').close(); $('#view').innerHTML = ''; }
+    if (hid !== curHid) { // 家が切り替わった: 前の家の品・開いている画面・取り消しの記録を残さない
+      curHid = hid; pend = createPending(); items = []; lastSig = ''; loaded = false; q = locF = ''; earlyAll = outOpen = false; sheet = null; rowDone.clear(); zeroedAt.clear(); boughtLoad(); hideToast();
+      document.querySelectorAll('dialog[open]').forEach((d) => d.close()); $('#view').innerHTML = '';
+    }
     if (s.household) unsub = store.subscribe((a, m) => {
       pendI = !!m?.pending; setPend(); loaded = true;
-      const sig = JSON.stringify(a);
-      if (sig !== lastSig) { lastSig = sig; items = a; render(); } else $('#who').textContent = whoText();
-    }, (e) => { loaded = true; syncMsg = ' ・ ⚠同期エラー'; toast(`同期できません: ${e.code || e.message}`); render(); });
+      pend.receive(a); if (!refresh()) paintWho();
+    }, (e) => { loaded = true; syncMsg = '家族と同期できていません'; toast(`同期できません: ${e.code || e.message}`); render(); });
     render();
   });
 })().catch((e) => { $('#view').innerHTML = `<div class="empty">起動に失敗: ${esc(e.message)}</div>`; });
 // ---------- アプリの更新 ----------
-const APP_VERSION = 'v39'; // sw.js のキャッシュ名(hs-vNN)と合わせる
+const APP_VERSION = 'v40'; // sw.js のキャッシュ名(hs-vNN)と合わせる
 // 新しい版が入ったら案内を出す(開いている画面は古いまま動き続けるので、押して読み込み直してもらう)
 function updateBanner() {
   if ($('#upd')) return;

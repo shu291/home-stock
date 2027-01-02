@@ -86,14 +86,17 @@ export function makeGuard(gapMs = 1500, holdMs = 3000) {
 // ダイアログ d の中でカメラを開き、番号を1つ読む。やめたら null
 // opts.onCode(code) を渡すと「連続モード」: 番号を読むたびに onCode を呼び(async 可)、カメラは開いたまま続ける。
 //   onCode が true を返したら、カメラを止めてその番号で resolve する(登録フォームを出したいとき)。やめる・閉じるは null。
+//   opts.full: 全画面で使うとき(#b-mid・#b-low に呼び出し側が部品を入れる)
 //   opts.guard(makeGuard)があれば、同じ番号の二重読みを防ぐ。opts を渡さなければ従来どおり(1つ読んだら終了)
 export function scan(d, opts = {}) {
   const { onCode, guard } = opts, keep = typeof onCode === 'function';
   return new Promise((resolve) => {
-    d.innerHTML = `<h3 id="dlg-h" tabindex="-1">バーコードを読み取る</h3><video id="bv" playsinline muted autoplay style="width:100%;border-radius:12px;background:#000;min-height:160px;max-height:40vh;object-fit:contain"></video>
-    <div class="sub" id="bs" role="status">カメラを起動中…</div>
-    <label for="bn">読めないときは番号を入力</label><div class="row"><input id="bn" inputmode="numeric" placeholder="13桁の番号"><button class="b" id="bg" style="white-space:nowrap;min-width:72px">決定</button></div>
-    <div class="row" style="margin-top:12px"><label class="b filebtn grow" style="margin:0">写真で読み取る<input type="file" id="bp" accept="image/*" capture="environment" class="vh"></label><button class="b grow" id="bx">やめる</button></div>`;
+    d.innerHTML = `<h3 id="dlg-h" tabindex="-1"${opts.full ? ' class="vh"' : ''}>バーコードを読み取る</h3><div class="cam"><video id="bv" playsinline muted autoplay></video><i class="aim" aria-hidden="true"></i><div id="bs" role="status">カメラを起動中…</div></div>
+    <div id="b-mid"></div><div id="b-low"></div>
+    <details class="more" id="b-man"><summary>読めないとき(番号を入れる・写真で読む)</summary>
+    <label for="bn">バーコードの下の番号</label><div class="row"><input id="bn" inputmode="numeric" placeholder="13桁の番号"><button type="button" class="b" id="bg" style="white-space:nowrap;min-width:72px">決定</button></div>
+    <label class="b filebtn" style="margin-top:8px">写真で読み取る<input type="file" id="bp" accept="image/*" capture="environment" class="vh"></label></details>
+    <div class="stickybar"><button type="button" class="b${opts.full ? ' p big1' : ''}" id="bx">${opts.full ? '終わる' : 'やめる'}</button></div>`;
     d.setAttribute('aria-labelledby', 'dlg-h');
     const $ = (s) => d.querySelector(s);
     const say = (t) => { const e = d.querySelector('#bs'); if (e) e.textContent = t; }; // 読み取りが終わって画面が変わった後は何もしない
@@ -121,12 +124,12 @@ export function scan(d, opts = {}) {
       try {
         try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }); }
         catch (e) { if (e?.name === 'OverconstrainedError') stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false }); else throw e; }
-      } catch (e) { say(`${camError(e)}。「写真で読み取る」か、番号の入力が使えます`); return; }
+      } catch (e) { say(`${camError(e)}。下の「読めないとき」から、番号か写真で入れられます`); const m = d.querySelector('#b-man'); if (m) m.open = true; return; }
       stop = () => stream.getTracks().forEach((t) => t.stop());
       if (done) return stop();
       v.srcObject = stream; await v.play().catch(() => {});
       if (done) return; // (待っている間に写真・番号入力で読み取りが終わっていた)
-      say('バーコードを枠いっぱいに映してください');
+      say('バーコードを枠に入れてください');
       const det = nativeDetector(), cv = document.createElement('canvas'), ctx = cv.getContext('2d', { willReadFrequently: true });
       const t0 = Date.now(); let last = '', lastAt = 0, zxFail = 0;
       const accept = (raw, fmt) => { // 同じ番号を連続2回読めたら確定(読み間違い防止)

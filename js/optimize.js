@@ -2,6 +2,7 @@
 // 推定なので、履歴が少ないうちは当たらない。使うほど正確になる。
 import { guessClass } from './category.js';
 import { canonCategory, canonLocation, fitLocation, SUB_LOC, CAT_LOC } from './taxonomy.js';
+import { levelOf, stateOf } from './state.js';
 
 const DAY = 86400000;
 
@@ -107,6 +108,13 @@ export function expiryDays(item, now = Date.now()) {
   return Math.round((e - today) / DAY);
 }
 
+// 「早めに使うもの」: 在庫があり、期限まで7日以内(切れた品も)。予測・前回からの期限は外れることがあるので出さない
+export const isGuess = (i) => i?.expirySrc === '予測' || i?.expirySrc === '前回';
+export function earlyUse(items, now = Date.now()) {
+  return items.filter((i) => +i.qty > 0 && !isGuess(i)).map((item) => ({ item, days: expiryDays(item, now) }))
+    .filter((x) => x.days !== null && x.days <= EXPIRY_DAYS).sort((a, b) => a.days - b.days || String(a.item.name).localeCompare(String(b.item.name), 'ja'));
+}
+
 // ---- 名前の類似 ----
 const KATA = (s) => s.replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60));
 const key = (name) => KATA(String(name || '').normalize('NFKC').toLowerCase()).replace(/[\s\-_()[\],./\\!?~*・、。【】「」『』※☆★〜]+/g, '');
@@ -141,7 +149,7 @@ export function mergeItems(keep, others, now = Date.now()) {
   const keys = [...new Set(all.flatMap((x) => x.srcKeys || []))]; if (keys.length) out.srcKeys = keys;
   // 「メモした品」はどれかにあれば引き継ぐ。「もう買わない」は全部に付いているときだけ残す
   const want = all.find(isWanted)?.want; if (want) out.want = { ...want, t: now }; else delete out.want;
-  if (all.every(isNoBuy)) out.noBuy = { t: now }; else delete out.noBuy;
+  if (all.every(isNoBuy)) out.noBuy = { ...out.noBuy, t: now }; else delete out.noBuy;
   const log = cleanLog(all.flatMap((x) => cleanLog(x.log, now))); delete out.log; if (log.length) out.log = log;
   return out;
 }
@@ -218,10 +226,11 @@ export function autoClassify(item, items = [], opts = {}) {
   return res;
 }
 
-// 足りないか。買い足しラインがある品はその数以下。ラインが無い品は使い切ったら(「もう買わない」= noBuy を除く)
+// 足りないか(買い物に出すか)。状態(state.js)が「少ない」か「ない」。「もう買わない」= noBuy と、「今回だけ外す」(0個の品の lv)を除く
 // noBuy: {t}「もう買わない」にした時刻。そのあと数が増えていれば(noBuy を知らない古い版の端末でも)無効
-export const isNoBuy = (i) => !!i.noBuy && !(+i.lastAdd?.t > +i.noBuy.t);
-export const isLow = (i) => (+i.minQty > 0 ? +i.qty <= +i.minQty : (+i.qty || 0) <= 0 && !isNoBuy(i));
+// noBuy.all が無いもの(前の版で付けた印)は、これまでどおり買い足しラインが0の品だけに効く
+export const isNoBuy = (i) => !!i.noBuy && !(+i.lastAdd?.t > +i.noBuy.t) && (!!i.noBuy.all || !(+i.minQty > 0));
+export const isLow = (i) => stateOf(i) !== 'ok' && levelOf(i) !== 'ok' && !isNoBuy(i);
 
 // 買い物リストに自分で足した品(want: {t, by})。そのあと数が増えていれば(古い版の端末で足した場合も)買い済み
 export const isWanted = (i) => !!i.want && !(+i.lastAdd?.t > +i.want.t);
