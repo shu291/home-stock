@@ -4,12 +4,13 @@ import { ocr, warmupOcr } from './ocr.js';
 import { gmailAvailable, fetchOrders } from './gmail.js';
 import { scan, makeGuard, lookupName, canonCode } from './barcode.js';
 import { isCounted, stateOf, setLevel, useOne, stopBuying, undoChange, trashAdd } from './state.js';
+import { createPending } from './pending.js';
 import { fold, search } from './search.js';
 import { CATS, LOCS, LEGACY_CATEGORY, canonCategory, canonLocation, catInfo, locInfo, categoryOptions, subOptions, locationOptions as baseLocationOptions } from './taxonomy.js';
 import * as config from './config.js';
 import { createSync, parseLayout, locKey, roomKind, spotKind } from './floorplan.js';
 import { guessClass } from './category.js';
-import { plan, expiryDays, earlyUse, isGuess, withLog, autoClassify, isLow, isWanted, isNoBuy, EXPIRY_DAYS } from './optimize.js';
+import { plan, expiryDays, earlyUse, isGuess, mergeItems, withLog, autoClassify, isLow, isWanted, isNoBuy, EXPIRY_DAYS } from './optimize.js';
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -28,16 +29,22 @@ let toastT;
 const hideToast = () => { const t = $('#toast'); t.classList.remove('on'); try { t.hidePopover?.(); } catch {} };
 const toast = (m, undo) => {
   const t = $('#toast'); clearTimeout(toastT); t.textContent = '';
-  if (undo) { const b = document.createElement('button'); b.textContent = '元に戻す'; b.onclick = async () => { hideToast(); try { await undo(); toast('元に戻しました'); } catch {} }; t.append(b); }
+  if (undo) { const b = document.createElement('button'); b.textContent = '元に戻す'; b.onclick = () => { hideToast(); toast('元に戻しました'); Promise.resolve(undo()).catch(() => {}); }; /* 圏外では保存の完了が返らないので待たない */ t.append(b); }
   const sp = document.createElement('span'); sp.className = 'm'; sp.textContent = m; t.append(sp);
   t.classList.add('on'); try { if (t.matches(':popover-open')) t.hidePopover(); t.showPopover?.(); } catch {} // 出し直して最前面へ(先に出ていたトーストが、あとから開いたダイアログの下に隠れないように)
   toastT = setTimeout(hideToast, undo ? 8000 : 2600);
 };
 // 保存に失敗したら理由を出す(これが無いと「追加したのに増えない」原因が見えない)
-const save = (rec) => store.save(rec).catch((e) => { toast(`保存できませんでした: ${e.code || e.message}`); throw e; });
+// 保存・削除はすぐ items に映す(届くのを待つあいだに続けて操作しても、古い品で上書きしない)。届いた一覧との合わせ方は pending.js
+let pend = createPending();
+function refresh() { const a = pend.list(), sig = JSON.stringify(a); if (sig === lastSig) return false; lastSig = sig; items = a; render(); return true; }
+function send(id, rec, run, ng) {
+  const p = pend, k = p.push(id, rec), r = run(); refresh();
+  return r.catch((e) => { p.drop(k); if (p === pend) refresh(); toast(`${ng}: ${e.code || e.message}`); throw e; });
+}
+const save = (r) => { const rec = r.id ? r : { ...r, id: newId() }; return send(rec.id, rec, () => store.save(rec), '保存できませんでした'); };
 // 数量が変わる保存はすべてここを通す(使用履歴 log を追記)。old=null は新規。opts.skip: 処分など消費ではない変更
 const recQty = (old, next, opts) => withLog(old, stampAdd(old, next, opts), Date.now(), opts);
-const saveQty = (old, next, opts) => save(recQty(old, next, opts));
 
 // ---------- 重複登録の注意(最後に数量が増えた記録 lastAdd) ----------
 // lastAdd: { t: 時刻ms, by: 追加した人の表示名, u: その人の uid(自分かどうかの判定用), n: 増えた数 }。品目に足すだけの任意フィールド(古い版・ルールの変更は不要)。
@@ -317,11 +324,18 @@ let tapT = 0; // 続けて2回触ったとき、同じ場所に出た「元に�
 const lateTap = () => Date.now() - tapT > 500;
 const sayLive = (m) => { $('#live').textContent = m; };
 
-// 1回の操作だけを、いまの品の上で取り消す(その間の家族の変更は残す)
+// 1回の操作だけを、いまの品の上で取り消す(その間の家族の変更は残す)。before=null は足した品 / after=null は消した品
 function undoOp({ before, after }) {
+  if (!after) { restoreItem(before); return Promise.resolve(); }
   const cur = items.find((x) => x.id === after.id); if (!cur) return Promise.resolve();
   const r = undoChange(cur, before, after);
-  return r ? save(r) : store.remove(cur.id);
+  return r ? save(r) : dropItem(cur);
+}
+const undoAll = (ops) => Promise.all([...ops].reverse().map(undoOp));
+// いまの品に変更を1つ保存して、取り消し用の記録 [{before, after}] を返す(品が無ければ空)
+function change(id, fn) {
+  const before = items.find((x) => x.id === id); if (!before) return [];
+  const after = fn({ ...before }); save(after).catch(() => {}); return [{ before, after }];
 }
 // 1品ぶんの導出値(期限・分類・置き場所)。d は期限までの日数
 function infoOf(i, now = Date.now()) {
@@ -350,7 +364,7 @@ function rowHtml(x, where) {
   const { i } = x, st = statusOf(x), done = rowDone.has(i.id), cnt = isCounted(i), n = esc(i.name), on = i.qty > 0;
   const text = st.map(([c, t]) => `<span class="${c}">${t}</span>`).concat(where ? [`<span>${esc(x.li.name || '場所なし')}</span>`] : []).join('<span aria-hidden="true"> ・ </span>');
   return `<div class="it" data-id="${esc(i.id)}"><div class="mid"><button type="button" class="info" data-edit aria-label="${n}を直す"><span class="nm">${n}</span>${text ? `<span class="st">${text}</span>` : ''}</button>${done && on ? `<button type="button" class="link" data-undo aria-label="${n}を元に戻す">元に戻す</button>` : ''}</div>`
-    + (cnt && on ? `<span class="num" aria-label="残り${i.qty}">${i.qty}</span>` : '')
+    + (cnt && on ? `<span class="num" aria-label="残り${esc(i.qty)}">${esc(i.qty)}</span>` : '')
     + (on ? `<button type="button" class="b" data-use aria-label="${n}${cnt ? 'を1つ使った' : 'がなくなった'}">${cnt ? '使った' : 'なくなった'}</button>` : done ? `<button type="button" class="b" data-undo aria-label="${n}を元に戻す">元に戻す</button>` : '') + '</div>';
 }
 // 品の行のボタン。一覧と、間取りの収納場所のシートで共通。操作したら true
@@ -425,7 +439,7 @@ const addAt = (name) => setCtx({ location: name, category: '', sub: '', sticky: 
 const planEnv = {
   sync: () => sync, items: () => items, ctx: () => addCtx,
   status: () => ({ ready: layoutReady, pending: pendL, error: layoutErr }),
-  toast, save: (rec) => save(rec), rows: planRows, rowClick: rowAction, edit: (it) => itemSheet(it),
+  toast, move: (i, name) => change(i.id, (x) => ({ ...x, location: name })), undo: undoAll, rows: planRows, rowClick: rowAction, edit: (it) => itemSheet(it),
   add: (name) => { addAt(name); nameDialog(); }, scan: (name) => { addAt(name); barcodeAdd(); },
 };
 function renderPlan(v) { v.innerHTML = `${subHead('間取り', 'family')}<div id="fp"></div>`; showPlan(); }
@@ -496,7 +510,7 @@ function boughtLoad() {
 // 買った印が生きているか(そのあと減った・もう一度書き足した品は、また「買うもの」に戻す)
 const isBought = (i) => { const op = bought.get(i.id); return !!op && i.qty >= op.after.qty && !isWanted(i); };
 const buyList = () => items.filter((i) => onList(i) && !isBought(i));
-const homeText = (i) => { const s = stateOf(i); return s === 'none' ? '家にない' : isCounted(i) ? `家に${i.qty}つ` : s === 'low' ? '家に少し' : '家にある'; };
+const homeText = (i) => { const s = stateOf(i); return s === 'none' ? '家にない' : isCounted(i) ? `家に${esc(i.qty)}つ` : s === 'low' ? '家に少し' : '家にある'; };
 
 // 欄は作り直さない(家族の更新で描き直しても、入力中の文字が消えないように)
 function renderShop(v) {
@@ -535,12 +549,12 @@ function shopAction(b) {
     tapT = Date.now(); const op = restock(i, { ...i, qty: i.qty + (i.buyQty || 1), boughtAt: todayStr() });
     bought.set(i.id, op); boughtSave(); save(op.after).catch(() => { bought.delete(i.id); boughtSave(); render(); });
   } else if (b.dataset.undo !== undefined && lateTap()) { const op = bought.get(i.id); bought.delete(i.id); boughtSave(); undoOp(op).catch(() => {}); render(); }
-  else if (b.dataset.off !== undefined) { const op = offList(i); toast(`「${i.name}」を買い物から外しました`, () => (op ? undoOp(op) : save(i))); }
+  else if (b.dataset.off !== undefined) { const op = offList(i); toast(`「${i.name}」を買い物から外しました`, () => undoOp(op)); }
 }
-// 買い物から外す。メモのためだけに作った品(一度も在庫になっていない)は品ごと消して null を返す
+// 買い物から外す。メモのためだけに作った品(一度も在庫になっていない)は品ごと消す(after が null)
 const memoOnly = (i) => !!i.memo && i.qty <= 0 && !i.lastAdd;
 function offList(i) {
-  if (memoOnly(i)) { store.remove(i.id).catch(() => {}); return null; }
+  if (memoOnly(i)) { dropItem(i).catch(() => {}); return { before: i, after: null }; }
   let r = { ...i }; if (isWanted(r)) { delete r.want; delete r.memo; }
   if (isLow(r)) r = stateOf(r) === 'none' ? stopBuying(r) : setLevel(r, 'ok');
   save(r).catch(() => {}); return { before: i, after: r };
@@ -551,7 +565,7 @@ function addWant(name) {
   if (ex) { const after = wantRec(ex); save(after).catch(() => {}); return toast(`「${ex.name}」を買い物に入れました(${homeText(ex)})`, () => undoOp({ before: ex, after })); }
   const r = autoClassify({ name, category: '', location: '' }, items, { locs: locationOptions(items) });
   const rec = wantRec({ id: newId(), name, qty: 0, category: r.category, ...(r.sub ? { sub: r.sub } : {}), location: r.location, minQty: 0, buyQty: 1, expiry: '', source: 'manual', memo: true, ...(r.category || r.location ? { auto: true } : {}) });
-  save(rec).catch(() => {}); toast(`「${name}」を買い物に入れました`, () => store.remove(rec.id));
+  save(rec).catch(() => {}); toast(`「${name}」を買い物に入れました`, () => undoOp({ before: null, after: rec }));
 }
 
 // ---------- 整理する(設定の中。端末内の記録からの提案で、外部には送信しない) ----------
@@ -562,19 +576,23 @@ function aiCards() {
   const p = getPlan(), dm = dismissed(), cs = [];
   for (const { item: i, cur, sug, rate } of p.parSuggestions) cs.push({ type: 'par', key: `par:${i.id}:${sug.minQty}:${sug.buyQty}`, title: `${nm(i)}の買い方を見直しませんか`,
     body: `いま: ${cur.minQty}個以下になったら買い物に出す ・ 1回に${cur.buyQty}個買う<br>→ <b>${sug.minQty}個以下で出す ・ 1回に${sug.buyQty}個買う</b>にするとちょうどよさそうです。<br><span class="sub">1週間に約${Math.max(1, Math.round(rate * 7))}個使っています。</span>`,
-    ok: { label: '変更する', fn: () => save({ ...i, minQty: sug.minQty, buyQty: sug.buyQty }) } });
+    ok: { label: '変更する', fn: () => change(i.id, (x) => ({ ...x, minQty: sug.minQty, buyQty: sug.buyQty })) } });
   for (const g of p.duplicates) cs.push({ type: 'dup', key: `dup:${g.items.map((x) => x.id).sort().join(',')}`, title: '同じ品かもしれません',
-    body: `${g.items.map((x) => `${nm(x)}(${x.qty})`).join(' と ')}<br>→ ${nm(g.keep)} <b>${g.merged.qty}</b>個にまとめます。`,
-    ok: { label: 'まとめる', fn: async () => { await save(g.merged); for (const x of g.items) if (x !== g.keep) await store.remove(x.id); } } });
+    body: `${g.items.map((x) => `${nm(x)}(${esc(x.qty)})`).join(' と ')}<br>→ ${nm(g.keep)} <b>${g.merged.qty}</b>個にまとめます。`,
+    ok: { label: 'まとめる', fn: () => {
+      const a = g.items.map((x) => items.find((i) => i.id === x.id)).filter(Boolean), keep = a.find((x) => x.id === g.keep.id), rest = a.filter((x) => x !== keep); if (!keep || !rest.length) return [];
+      const ops = change(keep.id, () => mergeItems(keep, rest)); rest.forEach((x) => dropItem(x).catch(() => {})); // まとめて消える側も「最近消した品」に残る
+      return [...ops, ...rest.map((x) => ({ before: x, after: null }))];
+    } } });
   const fills = p.autoFill;
   if (fills.length) {
     const nc = fills.filter((x) => x.category).length, nl = fills.filter((x) => x.location).length;
     cs.push({ type: 'auto', key: `auto:${hash(fills.map((x) => x.item.id).sort().join())}`, title: `分類がまだの${fills.length}件に、自動で分類をつけます`,
       body: `分類 ${nc}件・置き場所 ${nl}件を入れます(もう入っているものは変えません)。<br>${fills.slice(0, 6).map((x) => `${nm(x.item)}→${esc([x.item.category ? '' : x.category, x.item.location ? '' : x.location].filter(Boolean).join(' / '))}`).join('<br>')}${fills.length > 6 ? `<br>ほか${fills.length - 6}件` : ''}`,
-      ok: { label: `${fills.length}件に適用`, fn: () => Promise.all(fills.map((x) => save({ ...x.item, category: x.item.category || x.category, location: x.item.location || x.location, ...(x.sub && !x.item.sub ? { sub: x.sub } : {}), auto: true }))) } });
+      ok: { label: `${fills.length}件に適用`, fn: () => fills.flatMap((f) => change(f.item.id, (x) => ({ ...x, category: x.category || f.category, location: x.location || f.location, ...(f.sub && !x.sub ? { sub: f.sub } : {}), auto: true }))) } });
   }
   for (const { item: i, idleDays, days } of p.overstock) cs.push({ type: 'over', key: `over:${i.id}`, title: `${nm(i)}は十分あります`,
-    body: `${idleDays}日間動きがなく、${i.qty}個あります${days === null ? '' : `(いまのペースで${days > 365 ? '1年以上' : `約${Math.round(days)}日`}分)`}。しばらく買わなくて大丈夫そうです。`, ok: null, no: '見ました' });
+    body: `${idleDays}日間動きがなく、${esc(i.qty)}個あります${days === null ? '' : `(いまのペースで${days > 365 ? '1年以上' : `約${Math.round(days)}日`}分)`}。しばらく買わなくて大丈夫そうです。`, ok: null, no: '見ました' });
   return cs.filter((c) => !dm[c.key]);
 }
 
@@ -598,21 +616,13 @@ function renderAi(v) {
   <div class="two"><button type="button" class="b" id="xr-go" ${ne ? '' : 'disabled'}>1品ずつ入れる</button><button type="button" class="b" id="xr-bulk" ${ne ? '' : 'disabled'}>予測でまとめて</button></div></div>`
     + (cs.length ? GROUPS.map(group).join('') : '<div class="empty">ほかに整理するものはありません</div>');
   $('#xr-go').onclick = () => expiryRound(); $('#xr-bulk').onclick = () => bulkExpiry();
-  // 反映後に「元に戻す」: 反映で変わった品目だけ、反映前の内容に保存し直す(その間の他の人の変更は巻き込まない)
-  const run = (f) => async () => {
-    const snap = new Map(items.map((i) => [i.id, JSON.stringify(i)]));
-    try {
-      await f(); await new Promise((r) => setTimeout(r, 60));
-      const back = [...snap].filter(([id, j]) => { const c = items.find((x) => x.id === id); return !c || JSON.stringify(c) !== j; }).map(([, j]) => JSON.parse(j));
-      toast('直しました', back.length ? async () => { for (const o of back) await save(o); } : null);
-    } catch {}
-    render();
-  };
+  // f は取り消し用の記録を返す。「元に戻す」は、その操作だけを取り消す
+  const run = (f) => () => { const ops = f(); toast('直しました', ops.length ? () => undoAll(ops) : null); render(); };
   const of = (t) => cs.filter((c) => c.type === t);
   v.querySelectorAll('details.grp').forEach((d) => (d.ontoggle = () => (d.open ? gOpen.add(d.dataset.g) : gOpen.delete(d.dataset.g))));
   v.querySelectorAll('[data-more]').forEach((b) => (b.onclick = () => { gAll.add(b.dataset.more); render(); }));
   v.querySelectorAll('[data-bulk-no]').forEach((b) => (b.onclick = () => { const ks = of(b.dataset.bulkNo).map((c) => c.key); ks.forEach(dismiss); toast(`${ks.length}件を${b.dataset.bulkNo === 'over' ? '見ました' : 'あとで'}にしました`, () => undismiss(ks).then(render)); render(); }));
-  v.querySelectorAll('[data-bulk-ok]').forEach((b) => (b.onclick = run(async () => { for (const c of of(b.dataset.bulkOk)) await c.ok.fn(); })));
+  v.querySelectorAll('[data-bulk-ok]').forEach((b) => (b.onclick = run(() => of(b.dataset.bulkOk).flatMap((c) => c.ok.fn()))));
   v.querySelectorAll('[data-no]').forEach((b) => (b.onclick = () => { dismiss(cs[b.dataset.no].key); render(); }));
   v.querySelectorAll('[data-ok]').forEach((b) => (b.onclick = run(cs[b.dataset.ok].ok.fn)));
 }
@@ -622,16 +632,21 @@ const trashLoad = () => { try { const a = JSON.parse(localStorage.getItem(TKEY))
 const trashSave = (a) => { try { localStorage.setItem(TKEY, JSON.stringify(a)); } catch {} };
 const trashMine = () => trashLoad().filter((e) => e.hid === curHid);
 const trashDrop = (id) => trashSave(trashLoad().filter((e) => !(e.hid === curHid && e.item.id === id)));
+// 品を消すときは、必ずここを通す(最近消した品に入れてから消す)
+function dropItem(it) { trashSave(trashAdd(trashLoad(), curHid, it)); return send(it.id, null, () => store.remove(it.id), '消せませんでした'); }
 function removeItem(it) {
-  trashSave(trashAdd(trashLoad(), curHid, it));
-  store.remove(it.id).catch((e) => toast(`消せませんでした: ${e.code || e.message}`));
+  dropItem(it).catch(() => {});
   toast(`「${it.name}」を消しました`, () => restoreItem(it));
 }
-const restoreItem = (it) => save(it).then(() => trashDrop(it.id));
+// 戻す。同じ品がもうあれば、上書きしない(false を返す)。保存の完了は待たない(圏外でも記録が残らないように)。失敗したら記録を戻す
+function restoreItem(it) {
+  trashDrop(it.id); if (items.some((x) => x.id === it.id)) return false;
+  const hid = curHid; save(it).catch(() => trashSave(trashAdd(trashLoad(), hid, it))); return true;
+}
 function renderTrash(v) {
   const a = trashMine();
   v.innerHTML = `${subHead('最近消した品', 'family')}<p class="sub">この端末で消した品を、新しい順に30品まで残しています。</p>` + (a.length ? a.map((e) => `<div class="li" data-id="${esc(e.item.id)}"><span class="grow nm">${esc(e.item.name)}<small>${agoJa(e.t)}に消しました</small></span><button type="button" class="b" aria-label="${esc(e.item.name)}を戻す">戻す</button></div>`).join('') : '<div class="empty"><p class="tt">消した品はありません</p></div>');
-  v.querySelectorAll('.li button').forEach((b) => (b.onclick = () => { const e = trashMine().find((x) => x.item.id === b.closest('.li').dataset.id); if (e) restoreItem(e.item).then(() => { toast(`「${e.item.name}」を戻しました`); render(); }).catch(() => {}); }));
+  v.querySelectorAll('.li button').forEach((b) => (b.onclick = () => { const e = trashMine().find((x) => x.item.id === b.closest('.li').dataset.id); if (!e) return; toast(restoreItem(e.item) ? `「${e.item.name}」を戻しました` : `「${e.item.name}」は、もう家にあるものに入っています`); render(); }));
 }
 
 
@@ -1147,7 +1162,7 @@ function reviewDialog() {
         if (!ex.location && e.location) { rec.location = e.location; au = au || e.locSrc === 'auto'; }
         if (au) rec.auto = true;
         if (c.expiry && (c.ue || !ex.expiry || ex.qty <= 0)) { if (c.expirySrc === '手入力') xsJudge(ex, c.expiry); putExpiry(rec, { date: c.expiry, kind: c.expiryKind, src: c.expirySrc || '手入力', from: c.expiryFrom || todayStr(), level: c.expiryLevel }); }
-      } else rec = { name: c.name.trim(), qty: c.qty, category: e.category, ...(e.sub ? { sub: e.sub } : {}), location: e.location, minQty: 0, buyQty: 1, price: c.price || 0, boughtAt: c.boughtAt || '', source: c.source, srcKeys: keys, ...(e.auto ? { auto: true } : {}) };
+      } else rec = { id: newId(), name: c.name.trim(), qty: c.qty, category: e.category, ...(e.sub ? { sub: e.sub } : {}), location: e.location, minQty: 0, buyQty: 1, price: c.price || 0, boughtAt: c.boughtAt || '', source: c.source, srcKeys: keys, ...(e.auto ? { auto: true } : {}) };
       if (!ex && c.expiry) putExpiry(rec, { date: c.expiry, kind: c.expiryKind, src: c.expirySrc || '手入力', from: c.expiryFrom || todayStr(), level: c.expiryLevel });
       if (rec.location) wheres.add(rec.location);
       rec = withLog(ex || null, stampAdd(ex || null, rec)); // 数量の履歴・最後に追加した記録を追記
@@ -1194,7 +1209,7 @@ function paintSes() {
   const box = $('#ses'); if (!box || !ses) return;
   const op = ses.ops[ses.ops.length - 1], a = op?.after;
   $('#sar').hidden = !op && !ses.msg; $('#sa-bar').hidden = !op;
-  setHtml($('#sa-res'), `${ses.msg ? `<div class="sub">${esc(ses.msg)}</div>` : ''}${a ? `${ses.msg ? '' : '<div class="okt">追加しました</div>'}<div class="ttl">${esc(a.name)}</div><div class="sub">${a.location ? `${esc(a.location)}に入れました。` : ''}いま${a.qty}個</div>` : ''}`);
+  setHtml($('#sa-res'), `${ses.msg ? `<div class="sub">${esc(ses.msg)}</div>` : ''}${a ? `${ses.msg ? '' : '<div class="okt">追加しました</div>'}<div class="ttl">${esc(a.name)}</div><div class="sub">${a.location ? `${esc(a.location)}に入れました。` : ''}いま${esc(a.qty)}個</div>` : ''}`);
   const names = [...new Map(ses.ops.map((o) => [o.after.id, o.after.name])).values()];
   setHtml($('#sa-list'), names.length ? `<h4 class="sec" id="sa-cnt">今回追加したもの ${names.length}つ</h4><p class="sub">${names.map(esc).join('、')}</p>` : '');
   $('#sa-undo').onclick = () => {
@@ -1292,7 +1307,7 @@ function nameDialog(name0 = '', memo = '') {
   };
   const paint = () => {
     const ex = sameOf(), nt = addNote(ex);
-    setHtml($('#f-dup'), ex ? `<p class="sub">「${esc(ex.name)}」は登録済みです(いま${ex.qty}個)。追加すると数が増えます。</p>${noteHtml(nt)}` : '');
+    setHtml($('#f-dup'), ex ? `<p class="sub">「${esc(ex.name)}」は登録済みです(いま${esc(ex.qty)}個)。追加すると数が増えます。</p>${noteHtml(nt)}` : '');
     $('#ok').textContent = nt ? 'それでも追加する' : '追加';
   };
   const put1 = async (name, ex) => {
@@ -1334,7 +1349,7 @@ function barcodeForm(d, code0) {
     <label for="b-n">名前</label><input id="b-n" value="${esc(ex?.name || '')}" placeholder="${ex ? '' : '商品名を検索中…'}">
     <div id="b-dup"></div>
     <div class="sub" id="b-note" role="status" aria-live="polite" style="margin-top:4px"></div><div id="b-help" hidden></div>
-    <label for="b-q">${ex ? `追加する数(いま ${ex.qty})` : '数'}</label><input id="b-q" type="number" inputmode="numeric" enterkeyhint="done" min="1" value="1">
+    <label for="b-q">${ex ? `追加する数(いま ${esc(ex.qty)})` : '数'}</label><input id="b-q" type="number" inputmode="numeric" enterkeyhint="done" min="1" value="1">
     <details class="more"><summary>期限・置き場所も入れる</summary>
     <div class="exr" id="b-ex"><div class="exl" id="b-et" role="status" aria-live="polite"></div><label class="b filebtn xbig2">期限を撮る<input type="file" accept="image/*" capture="environment" class="vh" id="b-ep"></label><div class="exa"><button type="button" class="b" id="b-ei">日付を入力</button><button type="button" class="b" id="b-ex-x" hidden>外す</button></div></div>
     <div class="grid2"><div><label for="b-l">置き場所</label><select id="b-l"></select></div><div><label for="b-c">分類</label><select id="b-c"></select></div><div><label for="b-s">細かい分類</label><select id="b-s"></select></div></div>
@@ -1394,7 +1409,7 @@ function barcodeForm(d, code0) {
       if (sent) return; sent = true;
       if (!B.user) await Promise.race([expP, new Promise((r) => setTimeout(r, 500))]); // 自動の期限が計算中なら、少しだけ待つ
       const add = Math.max(1, +d.querySelector('#b-q').value || 1);
-      const same = ex || items.find((i) => norm(i.name) === norm(name)), v = cf.values();
+      const same = (ex && items.find((i) => i.id === ex.id)) || items.find((i) => norm(i.name) === norm(name)), v = cf.values(); // 開いているあいだに家族が変えていれば、その品に足す
       stopUi();
       added(same || null, recQty(same || null, addRec({ same, name, code, add, v, B }))); resolve(true);
     };
@@ -1688,7 +1703,7 @@ async function expiryRound(f = {}) {
     d.innerHTML = `<div class="xrh"><h3 id="exr-h" tabindex="-1">期限をまとめて入れる</h3><span class="xrp" aria-label="${n}品め、全部で${total}品">${n}/${total}</span></div>
       <div class="xrbar" role="progressbar" aria-label="進み具合" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${pos}"><i style="width:${Math.round((pos / total) * 100)}%"></i></div>
       ${tag ? `<p class="sub" style="margin:4px 0">対象: ${esc(tag)}</p>` : ''}<div class="xrm sub" role="status">${esc(msg)}</div>
-      <div class="card xrit"><div class="xrn" id="xr-nm" tabindex="-1">${esc(i.name)}</div><div class="sub">${esc(x.li.name || '置き場所なし')} ・ ${esc(x.sub || x.ci.name || '未分類')} ・ 残り${i.qty}個</div></div>
+      <div class="card xrit"><div class="xrn" id="xr-nm" tabindex="-1">${esc(i.name)}</div><div class="sub">${esc(x.li.name || '置き場所なし')} ・ ${esc(x.sub || x.ci.name || '未分類')} ・ 残り${esc(i.qty)}個</div></div>
       <div class="xrg"><label class="b filebtn xrb"><span class="xri" aria-hidden="true">📷</span>期限を撮る<input type="file" accept="image/*" capture="environment" class="vh" data-ph></label>
       <button type="button" class="b xrb" data-a="pred" ${r ? '' : 'disabled'}><span class="xri" aria-hidden="true">🔮</span>予測を使う<small>${r ? `${tagOf('予測', r.level)} ${dateJa(r.date)}` : 'この品は予測できません'}</small></button>
       <button type="button" class="b xrb" data-a="inp" aria-expanded="${inp}"><span class="xri" aria-hidden="true">⌨</span>日付を入力</button>
@@ -1706,8 +1721,8 @@ async function expiryRound(f = {}) {
     const ok = d.querySelector('[data-a=iok]'); if (ok) { ok.disabled = !sel.date; ok.textContent = sel.date ? `この日付で入れる ・ ${fullDate(sel.date)}` : 'この日付で入れる'; }
   };
   const next = (i, S) => { // S あり=期限を保存して進む / なし=スキップ
-    hist.push({ pos, old: S ? i : null });
-    if (S) { save(putExpiry({ ...i }, S)).catch(() => {}); put++; msg = `「${i.name}」に期限を入れました(${dateJa(S.date)})`; } else { skip++; msg = `「${i.name}」はスキップしました`; }
+    hist.push({ pos, ops: S ? change(i.id, (x) => putExpiry(x, S)) : null });
+    if (S) { put++; msg = `「${i.name}」に期限を入れました(${dateJa(S.date)})`; } else { skip++; msg = `「${i.name}」はスキップしました`; }
     pos++; inp = false; sel = { date: '', kind: '' }; draw();
   };
   d.onclick = (e) => {
@@ -1715,7 +1730,7 @@ async function expiryRound(f = {}) {
     if (b.dataset.x !== undefined) return d.close();
     if (b.dataset.k) { sel.kind = sel.kind === b.dataset.k ? '' : b.dataset.k; return markIn(); }
     const a = b.dataset.a, i = cur();
-    if (a === 'back') { const h = hist.pop(); if (!h) return; if (h.old) { save(h.old).catch(() => {}); put--; } else skip--; pos = h.pos; msg = 'ひとつ前にもどしました'; inp = false; return draw(); }
+    if (a === 'back') { const h = hist.pop(); if (!h) return; if (h.ops) { undoAll(h.ops).catch(() => {}); put--; } else skip--; pos = h.pos; msg = 'ひとつ前にもどしました'; inp = false; return draw(); }
     if (!i) return;
     if (a === 'skip') return next(i, null);
     if (a === 'inp') { inp = !inp; d.dataset.keep = '1'; return draw(); }
@@ -1757,14 +1772,13 @@ async function bulkExpiry(f = {}) {
     if (b.dataset.x !== undefined) return d.close();
     if (b.dataset.lv) { lvl = b.dataset.lv; draw(); return d.querySelector(`[data-lv="${lvl}"]`)?.focus({ preventScroll: true }); }
     if (b.dataset.ok === undefined) return;
-    const olds = [], recs = [];
+    const ops = [];
     for (const o of all.filter((o) => LVR[o.r.level] >= LVR[lvl] && !off.has(o.x.i.id))) {
       const cur = items.find((i) => i.id === o.x.i.id); if (!cur || cur.expiry) continue; // 画面を開いている間に、他の人が期限を入れた品は触らない
-      olds.push(cur); recs.push(putExpiry({ ...cur }, { date: o.r.date, kind: o.r.kind, src: '予測', level: o.r.level, from: todayStr() }));
+      ops.push(...change(cur.id, (x) => putExpiry(x, { date: o.r.date, kind: o.r.kind, src: '予測', level: o.r.level, from: todayStr() })));
     }
-    d.close(); if (!recs.length) return toast('入れる品がありませんでした');
-    Promise.all(recs.map((r) => save(r))).catch(() => {});
-    toast(`${recs.length}品に予測の期限を入れました`, async () => { for (const o of olds) await save(o); });
+    d.close(); if (!ops.length) return toast('入れる品がありませんでした');
+    toast(`${ops.length}品に予測の期限を入れました`, () => undoAll(ops));
   };
   d.onchange = (e) => { const id = e.target.dataset?.id; if (id === undefined) return; e.target.checked ? off.delete(id) : off.add(id); const n = all.filter((o) => LVR[o.r.level] >= LVR[lvl] && !off.has(o.x.i.id)).length, ok = d.querySelector('[data-ok]'); ok.disabled = !n; ok.textContent = `この内容で入れる(${n}件)`; };
   d.onclose = () => { if (!d.open) afterFocus(origin)(); };
@@ -1818,7 +1832,7 @@ function shotAdd() {
     else if (nm) {
       const e = rowEff({ name: nm }), ex = items.find((x) => norm(x.name) === norm(nm));
       if (ex) { const rec = putExpiry({ ...ex }, S); save(rec).catch(() => {}); st.saved = { old: ex, rec }; }
-      else { const rec = putExpiry({ id: newId(), name: nm, qty: 1, category: e.category, ...(e.sub ? { sub: e.sub } : {}), location: e.location, minQty: 0, buyQty: 1, source: 'manual', ...(st.code ? { barcode: st.code } : {}), ...(e.auto ? { auto: true } : {}) }, S); saveQty(null, rec).catch(() => {}); st.saved = { old: null, rec }; created = true; }
+      else { const rec = putExpiry({ id: newId(), name: nm, qty: 1, category: e.category, ...(e.sub ? { sub: e.sub } : {}), location: e.location, minQty: 0, buyQty: 1, source: 'manual', ...(st.code ? { barcode: st.code } : {}), ...(e.auto ? { auto: true } : {}) }, S); const r1 = recQty(null, rec); save(r1).catch(() => {}); st.saved = { old: null, rec: r1 }; created = true; }
     } else return;
     made++; view('c');
   };
@@ -1831,7 +1845,7 @@ function shotAdd() {
     if (a === 'again') return view('a');
     if (a === 'save') return save1();
     if (a === 'next') return view('a');
-    if (a === 'undo') { const sv = st.saved; if (sv.old) save(sv.old).catch(() => {}); else store.remove(sv.rec.id).catch(() => {}); made--; toast('元に戻しました'); return view('b'); }
+    if (a === 'undo') { const sv = st.saved; undoOp({ before: sv.old, after: sv.rec }).catch(() => {}); made--; toast('元に戻しました'); return view('b'); }
     if (a === 'bc') { // バーコードで品を決める(読み取りの部品 scan は、このダイアログの中で動く)
       const code = await scan(d); if (!d.open) return;
       view('b'); if (!code) return;
@@ -1932,7 +1946,7 @@ function itemSheet(it0) {
     if (e.target.checked) return put(wantRec, '買い物に入れました');
     if (memoOnly(i)) sheet = null; // 品ごと消えるので、先に閉じる
     op = offList(i); msg = '買い物から外しました';
-    if (!op) { d.close(); toast(`「${i.name}」を買い物から外しました`, () => save(i)); } else paint();
+    if (!op.after) { const o = op; d.close(); toast(`「${i.name}」を買い物から外しました`, () => undoOp(o)); } else paint();
   };
   $('#s-cnt').onchange = (e) => { const on = e.target.checked; put((i) => ({ ...i, cnt: on }), on ? '数をかぞえます' : '数をかぞえません'); };
   $('#f-nb').onchange = (e) => { const on = e.target.checked; put((i) => { if (on) return stopBuying(i); delete i.noBuy; return i; }, on ? '買い物に出さないようにしました' : 'なくなったら買い物に出します'); };
@@ -1997,13 +2011,12 @@ document.addEventListener('focusin', (e) => { if (e.target.matches?.('input[type
     state = s; unsub?.(); unsub = null;
     const hid = s.household?.id ?? null; if (hid !== layoutHid) startLayout(hid);
     if (hid !== curHid) { // 家が切り替わった: 前の家の品・開いている画面・取り消しの記録を残さない
-      curHid = hid; items = []; lastSig = ''; loaded = false; q = locF = ''; earlyAll = outOpen = false; sheet = null; rowDone.clear(); zeroedAt.clear(); boughtLoad(); hideToast();
+      curHid = hid; pend = createPending(); items = []; lastSig = ''; loaded = false; q = locF = ''; earlyAll = outOpen = false; sheet = null; rowDone.clear(); zeroedAt.clear(); boughtLoad(); hideToast();
       document.querySelectorAll('dialog[open]').forEach((d) => d.close()); $('#view').innerHTML = '';
     }
     if (s.household) unsub = store.subscribe((a, m) => {
       pendI = !!m?.pending; setPend(); loaded = true;
-      const sig = JSON.stringify(a);
-      if (sig !== lastSig) { lastSig = sig; items = a; render(); } else paintWho();
+      pend.receive(a); if (!refresh()) paintWho();
     }, (e) => { loaded = true; syncMsg = '家族と同期できていません'; toast(`同期できません: ${e.code || e.message}`); render(); });
     render();
   });

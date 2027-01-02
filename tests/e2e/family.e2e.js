@@ -2,35 +2,12 @@
 // 本物の Firebase には繋がない。設定を偽の値に、Firebase の部品をページ内の偽物(メモリだけ)に差し替える
 const L = require('./lib.js');
 const T = L.suite('family'), ok = T.ok;
-const CFG = 'export const firebaseConfig = { apiKey: "fake", projectId: "fake" }; export const googleClientId = ""; export const yahooRelayUrl = ""; export const rakutenApi = { applicationId: "", accessKey: "" };';
-const FAKE = {
-  app: 'export const initializeApp = () => ({});',
-  auth: `export const getAuth = () => ({}); export class GoogleAuthProvider {} let cb; const U = { uid: 'u-a', displayName: 'A', email: 'a@example.com' };
-    export const onAuthStateChanged = (a, f) => { cb = f; setTimeout(() => f(localStorage.getItem('fake-in') ? U : null)); }; export const signInWithPopup = async () => { localStorage.setItem('fake-in', '1'); cb(U); }; export const signInWithRedirect = signInWithPopup; export const signOut = async () => { localStorage.removeItem('fake-in'); cb(null); };`,
-  firestore: `const KEY = 'fake-fs', load = () => JSON.parse(localStorage.getItem(KEY) || '{}'), subs = new Set(), DEL = '__del', clone = (v) => JSON.parse(JSON.stringify(v));
-    const sortKeys = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])])) : v); // 本物と同じく、項目の順番は変わる
-    const put = (fn) => { const d = load(); fn(d); localStorage.setItem(KEY, JSON.stringify(d)); setTimeout(() => subs.forEach((f) => f())); };
-    const noUndef = (v) => { if (v === undefined) throw new Error('undefined は保存できません'); if (v && typeof v === 'object') Object.values(v).forEach(noUndef); };
-    window.__fs = { load, set: (p, v) => put((d) => { d[p] = v; }), del: (p) => put((d) => { delete d[p]; }) };
-    export const initializeFirestore = () => ({}), getFirestore = initializeFirestore, persistentLocalCache = () => ({});
-    export const collection = (db, ...s) => ({ p: s.join('/') }), doc = (a, ...s) => ({ p: [a.p, ...s].filter(Boolean).join('/') });
-    const snap = (p) => { const v = load()[p]; return { id: p.split('/').pop(), exists: () => !!v, data: () => (v ? sortKeys(clone(v)) : undefined), metadata: { hasPendingWrites: false } }; };
-    export const getDoc = async (r) => snap(r.p), setDoc = async (r, v) => { noUndef(v); put((d) => { d[r.p] = clone(v); }); }, deleteDoc = async (r) => put((d) => { delete d[r.p]; });
-    export const arrayUnion = (x) => ({ __u: x }), deleteField = () => DEL;
-    export const updateDoc = async (r, v) => { if (!load()[r.p]) throw new Error('not-found'); put((d) => { for (const [k, x] of Object.entries(v)) { const s = k.split('.'), l = s.pop(); let o = d[r.p]; for (const q of s) o = o[q] ||= {}; if (x === DEL) delete o[l]; else if (x && x.__u) o[l] = [...new Set([...(o[l] || []), x.__u])]; else o[l] = clone(x); } }); };
-    export const onSnapshot = (r, o, cb) => { const isCol = r.p.split('/').length % 2, f = () => { if (!isCol) return cb(snap(r.p)); const docs = Object.keys(load()).filter((k) => k.startsWith(r.p + '/')).map(snap); cb({ docs, metadata: { hasPendingWrites: false } }); }; subs.add(f); setTimeout(f); return () => subs.delete(f); };`,
-};
 const H1 = 'HOUSEAAAAA', H2 = 'HOUSEBBBBB', path = (h, id) => `households/${h}/items/${id}`;
 
 async function main(base) {
   const br = await L.launch();
   const it = (o) => L.item({ updatedAt: 1, updatedBy: 'B', ...o });
-  const open = async (data, url = base, signed = true) => {
-    const r = await L.newPage(br, { base, local: { 'fake-fs': JSON.stringify(data), ...(signed ? { 'fake-in': '1' } : {}) } });
-    await r.page.route('**/js/config.js', (x) => x.fulfill({ contentType: 'text/javascript', body: CFG }));
-    for (const [k, body] of Object.entries(FAKE)) await r.page.route(`**/firebase-${k}.js`, (x) => x.fulfill({ contentType: 'text/javascript', headers: { 'access-control-allow-origin': '*' }, body }));
-    await r.page.goto(url); return r;
-  };
+  const open = (data, url = base, signed = true) => L.cloudPage(br, { base, data, url, signed });
   const db = (page) => page.evaluate(() => window.__fs.load());
   const remote = (page, p, patch) => page.evaluate(([p, patch]) => window.__fs.set(p, { ...window.__fs.load()[p], ...patch }), [p, patch]);
   const data = {

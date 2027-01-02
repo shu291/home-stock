@@ -67,7 +67,7 @@ function dialog(id) {
   return d;
 }
 
-// env: { sync(): createSync の入れ物, items(), status(): {ready, pending, error}, toast(msg, undo), save(item),
+// env: { sync(): createSync の入れ物, items(), status(): {ready, pending, error}, toast(msg, undo), move(item, 場所名): 置き場所を直して取り消し用の記録を返す, undo(記録),
 //        rows(items, ctx='loc'): 品目の行のHTML(ctx='cat' なら補助表示が置き場所), rowClick(button): 行の操作(使った・元に戻す・品を開く)をしたら true, edit(item), add(場所名), scan(場所名), ctx(): 入れる場所の指定 }
 export function mountPlan(host, env) {
   const S = { scope: 'house', edit: false, sel: null, zoom: 1, pal: false, more: false, sheet: null };
@@ -191,12 +191,12 @@ export function mountPlan(host, env) {
     const after = lay(); seen = after;
     const fail = (e) => env.toast(`間取りを保存できませんでした: ${e?.code || e?.message || ''}`);
     p.catch(fail);
-    const olds = o.items || [];
-    env.toast(msg, async () => {
+    const ops = o.ops || [];
+    env.toast(msg, () => {
       const { layout, skipped } = undoLayout(lay(), before, after);
       own++; try { sync().apply(layout).catch(fail); } finally { own--; }
       seen = lay(); S.sel = null; refresh();
-      for (const i of olds) await env.save(i); // 置き場所を直した品も戻す
+      env.undo(ops).catch(() => {}); // 置き場所を直した品も戻す(その間の家族の変更は残る)
       if (skipped.length) say('ほかの人が変更した部分は、そのままにしました');
     });
     refresh();
@@ -244,9 +244,9 @@ export function mountPlan(host, env) {
       r = op('rename', e.id, want); // 待つあいだに変わっていたら、いまの状態でやり直す
       if (!r.ok) return say(REASON[r.reason]);
     }
-    const olds = fix ? mine.map((i) => ({ ...i })) : [];
-    commit(r, `名前を「${r.name}」にしました${r.name !== String(want).trim() ? '(同じ名前があるため)' : ''}${fix ? `。品${olds.length}個の置き場所も直しました` : ''}`, { items: olds });
-    for (const i of olds) await env.save({ ...i, location: r.name });
+    const olds = fix ? mine : [], ops = [];
+    commit(r, `名前を「${r.name}」にしました${r.name !== String(want).trim() ? '(同じ名前があるため)' : ''}${fix ? `。品${olds.length}個の置き場所も直しました` : ''}`, { ops });
+    for (const i of olds) ops.push(...env.move(i, r.name));
   }
   const nameNote = (want, got) => (got !== String(want).trim() ? `<p class="sub">「${esc(String(want).trim())}」は家の中で他の部屋・収納場所と同じ名前になるため、「${esc(got)}」になりました。</p>` : '');
   async function doDelete() {
@@ -425,10 +425,10 @@ export function mountPlan(host, env) {
       fix = a === 'fix';
       r = addSpot(lay(), roomId, guessSpotKind(g.name), { name: g.name }); if (!r.ok) return stale();
     }
-    const olds = fix ? g.items.map((i) => ({ ...i })) : [];
+    const olds = fix ? g.items : [], ops = [];
     S.scope = roomId; S.edit = true; S.sel = r.id; S.pal = false;
-    commit(r, `「${r.name}」を「${lay().rooms[roomId].name}」に置きました。なぞって動かせます${fix ? `。品${olds.length}個の置き場所も直しました` : ''}`, { items: olds });
-    for (const i of olds) await env.save({ ...i, location: r.name });
+    commit(r, `「${r.name}」を「${lay().rooms[roomId].name}」に置きました。なぞって動かせます${fix ? `。品${olds.length}個の置き場所も直しました` : ''}`, { ops });
+    for (const i of olds) ops.push(...env.move(i, r.name));
     main.querySelector('#fp-t')?.focus({ preventScroll: true });
   }
   function nolocDialog() {

@@ -4,7 +4,7 @@
 //   cnt: true|false  数をかぞえる品か(無ければ、買い足しの数 minQty があれば数える)
 const num = (v) => +v || 0;
 // Firestore は項目の順番を並べ替えて返すので、順番によらない比べ方をする
-const stable = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((n) => [n, x[n]])) : x));
+export const stable = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((n) => [n, x[n]])) : x));
 const same = (a, b) => stable(a) === stable(b);
 
 export const isCounted = (i) => (typeof i?.cnt === 'boolean' ? i.cnt : num(i?.minQty) > 0);
