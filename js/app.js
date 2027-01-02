@@ -3,7 +3,7 @@ import { norm, parseReceipt, parseReceiptMeta, checkTotal } from './parse.js';
 import { ocr, warmupOcr } from './ocr.js';
 import { gmailAvailable, fetchOrders } from './gmail.js';
 import { scan, makeGuard, lookupName, canonCode } from './barcode.js';
-import { isCounted, stateOf, setLevel, useOne, stopBuying, undoChange, trashAdd } from './state.js';
+import { isCounted, stateOf, setLevel, useOne, skipBuying, stopBuying, undoChange, trashAdd } from './state.js';
 import { createPending } from './pending.js';
 import { fold, search } from './search.js';
 import { CATS, LOCS, LEGACY_CATEGORY, canonCategory, canonLocation, catInfo, locInfo, categoryOptions, subOptions, locationOptions as baseLocationOptions } from './taxonomy.js';
@@ -62,7 +62,7 @@ function stampAdd(old, next, opts) {
   if (d > 0) delete (next = { ...next }).want; // 足したら「メモした品」から外れる
   if (d > 0) {
     const t = Date.now(), rec = { ...next, lastAdd: { t, by: myName(), u: String(meUser()?.uid || ''), n: d, ...(opts?.via ? { via: opts.via } : {}) } };
-    if (opts?.keepNoBuy && rec.noBuy) rec.noBuy = { t }; else delete rec.noBuy;
+    if (opts?.keepNoBuy && rec.noBuy) rec.noBuy = { ...rec.noBuy, t }; else delete rec.noBuy;
     return rec;
   }
   return old?.lastAdd && !next.lastAdd ? { ...next, lastAdd: old.lastAdd } : next;
@@ -528,7 +528,7 @@ function renderShop(v) {
   const row = ({ i }, text) => {
     const n = esc(i.name), nm = `<span class="grow nm">${n}${i.want?.by && isWanted(i) ? `<small>${esc(i.want.by)}さんが書きました</small>` : ''}${i.buyQty > 1 && !isBought(i) ? `<small>${i.buyQty}つ買う</small>` : ''}</span>`;
     if (isBought(i)) return `<div class="li done" data-id="${esc(i.id)}"><span class="ckb" aria-hidden="true"><svg><use href="#i-ok"/></svg></span>${nm}<button type="button" class="b" data-undo aria-label="${n}の「買った」を取り消す">元に戻す</button></div>`;
-    if (shopEdit) return `<div class="li" data-id="${esc(i.id)}">${nm}<button type="button" class="b" data-off aria-label="${n}を買い物から外す">外す</button></div>`;
+    if (shopEdit) return `<div class="li" data-id="${esc(i.id)}">${nm}<span class="offs"><button type="button" class="b" data-off aria-label="${n}を今回だけ外す">今回だけ外す</button>${memoOnly(i) ? '' : `<button type="button" class="b" data-stop aria-label="${n}はもう買わない">もう買わない</button>`}</span></div>`;
     return `<button type="button" class="li" data-id="${esc(i.id)}" data-buy aria-label="${n}を買った(${homeText(i)})"><span class="ckb" aria-hidden="true"></span>${nm}<span class="sub">${text || homeText(i)}</span></button>`;
   };
   const soon = getPlan().soonOut.filter((x) => !onList(x.item) && !isNoBuy(x.item) && !isBought(x.item));
@@ -549,14 +549,13 @@ function shopAction(b) {
     tapT = Date.now(); const op = restock(i, { ...i, qty: i.qty + (i.buyQty || 1), boughtAt: todayStr() });
     bought.set(i.id, op); boughtSave(); save(op.after).catch(() => { bought.delete(i.id); boughtSave(); render(); });
   } else if (b.dataset.undo !== undefined && lateTap()) { const op = bought.get(i.id); bought.delete(i.id); boughtSave(); undoOp(op).catch(() => {}); render(); }
-  else if (b.dataset.off !== undefined) { const op = offList(i); toast(`「${i.name}」を買い物から外しました`, () => undoOp(op)); }
+  else if (b.dataset.off !== undefined || b.dataset.stop !== undefined) { const stop = b.dataset.stop !== undefined, op = offList(i, stop); toast(stop ? `「${i.name}」は、もう買い物に出しません` : `「${i.name}」を今回だけ外しました`, () => undoOp(op)); }
 }
-// 買い物から外す。メモのためだけに作った品(一度も在庫になっていない)は品ごと消す(after が null)
-const memoOnly = (i) => !!i.memo && i.qty <= 0 && !i.lastAdd;
-function offList(i) {
+// 買い物から外す(今回だけ / stop=もう買わない)。メモのためだけに作った品(一度も在庫になっていない)は品ごと消す(after が null)
+const memoOnly = (i) => !!i.memo && i.qty <= 0 && !i.lastAdd && !i.log?.length;
+function offList(i, stop) {
   if (memoOnly(i)) { dropItem(i).catch(() => {}); return { before: i, after: null }; }
-  let r = { ...i }; if (isWanted(r)) { delete r.want; delete r.memo; }
-  if (isLow(r)) r = stateOf(r) === 'none' ? stopBuying(r) : setLevel(r, 'ok');
+  const r = (stop ? stopBuying : skipBuying)(i);
   save(r).catch(() => {}); return { before: i, after: r };
 }
 const wantRec = (i) => { const { noBuy, ...rest } = i; return { ...rest, want: { t: Math.max(Date.now(), +i.lastAdd?.t || 0), by: store.mode === 'cloud' ? myName() : '' } }; };
@@ -1186,18 +1185,18 @@ function reviewDialog() {
 const scanAuto = () => lsGet('hs-scanauto') !== '0';
 const scanDup = () => lsGet('hs-scandup') !== '0';
 // 指定した場所・分類 > 自動分類 で、新しい品の分類・置き場所を決める(フォームの classForm と同じ優先。手で選ぶ欄が無いので touched は全部 false)
-function autoPlace(name, id) {
-  const x = addCtx, catX = x.category || '', subX = catX ? x.sub || '' : '', locX = x.location || '';
+function autoPlace(name, id, x = addCtx) {
+  const catX = x.category || '', subX = catX ? x.sub || '' : '', locX = x.location || '';
   const r = autoClassify({ id, name, category: catX, sub: subX, location: locX }, items, { locs: locationOptions(items) });
   const category = catX || r.category, sub = subX || r.sub, location = locX || r.location;
   return { category, sub, location, auto: !!((!catX && category) || (!locX && location)), touched: { c: false, s: false, l: false } };
 }
 // 自動の期限(登録フォームと同じ: 前回 > 予測。いまの期限が残っている品は変えない)
-async function autoB(name, code, same) {
+async function autoB(name, code, same, ctx = addCtx) {
   if ((same && same.expiry && same.qty > 0) || !name || !autoExp()) return {};
   const pv = prevInterval(name, code);
   if (pv) return { date: plusDays(todayStr(), pv.days), kind: pv.kind, src: '前回', from: todayStr() };
-  const v = autoPlace(name, same?.id), r = autoPred(await predictSafe({ name, category: v.category, sub: v.sub, location: v.location }));
+  const v = autoPlace(name, same?.id, ctx), r = autoPred(await predictSafe({ name, category: v.category, sub: v.sub, location: v.location }));
   return r ? { date: r.date, kind: r.kind, src: '予測', level: r.level, from: todayStr() } : {};
 }
 
@@ -1222,33 +1221,42 @@ function paintSes() {
   };
 }
 // 保存して、今回の記録に足す
-function added(before, after) {
-  tapT = Date.now(); ses.ops.push({ before, after }); ses.msg = '';
+function added(before, after, S = ses) {
+  const op = { before, after }; tapT = Date.now(); if (S) { S.ops.push(op); S.msg = ''; }
   save(after).catch(() => {}); try { navigator.vibrate?.(30); } catch {}
-  paintSes();
+  if (S && S === ses && dlg.open) paintSes(); else toast(`「${after.name}」を追加しました`, () => undoOp(op)); // 調べているあいだに画面が閉じられた
 }
 
 async function barcodeAdd() {
   const d = $('#dlg'); openDlg('barcode'); ses ||= newSes();
-  const guard = makeGuard(), hid = curHid; let next = '', files = null;
+  const guard = makeGuard(), hid = curHid; const my = ses; let next = '', files = null, ended = false, looking = false;
   const say = (m) => { const e = d.querySelector('#bs'); if (e) e.textContent = m; };
   const onCode = async (code) => {
     if (!scanAuto()) return true; // 毎回たしかめる: 読むたびにフォーム
-    const c = canonCode(code); let same = items.find((i) => canonCode(i.barcode) === c), name = same?.name || '';
+    const c = canonCode(code), ctx = { ...addCtx }; let same = items.find((i) => canonCode(i.barcode) === c), name = same?.name || '';
+    const ask = () => { if (ended) askLater(c, ctx); return !ended; }; // フォームで聞く。もう「終わる」が押されていたら、あとから聞く
+    looking = true; try {
     if (!same) {
       say('商品の名前を調べています…');
       try { name = await lookupName(c); } catch { name = ''; }
       if (curHid !== hid) return false; // 待っているあいだに家が切り替わった
-      if (!name) return true; // 名前が見つからない: フォームで聞く
+      if (!name) return ask(); // 名前が見つからない: フォームで聞く
       same = items.find((i) => norm(i.name) === norm(name));
     }
-    if (same && scanDup() && dupSuspect(same)) return true; // 重複の疑い: フォームで確認
-    const v = autoPlace(name, same?.id), B = await autoB(name, c, same);
+    if (same && scanDup() && dupSuspect(same)) return ask(); // 重複の疑い: フォームで確認
+    const v = autoPlace(name, same?.id, ctx), B = await autoB(name, c, same, ctx);
     if (curHid !== hid) return false;
-    if (same) same = items.find((i) => i.id === same.id) || same; // 待っているあいだに変わっていれば最新を使う
-    added(same || null, recQty(same || null, addRec({ same, name, code: c, add: 1, v, B })));
+    same = items.find((i) => i.id === same?.id) || items.find((i) => canonCode(i.barcode) === c || norm(i.name) === norm(name)); // 待っているあいだに変わっていれば最新を使う
+    added(same || null, recQty(same || null, addRec({ same, name, code: c, add: 1, v, B })), my); // 途中で「終わる」が押されていても、読んだ品は入れる
     guard.mark(code); say('続けて、次の品をかざしてください');
     return false;
+    } finally { looking = false; }
+  };
+  // 画面を閉じたあとで、聞くことが出てきた品: ほかの画面を開いていなければフォームを出す
+  const askLater = async (c, ctx) => {
+    if (d.open) return toast(`読んだ品(${c})の名前が分かりませんでした。もう一度読んでください`);
+    ses = newSes(); setCtx({ ...ctx }); openDlg('barcode'); const S = ses; await barcodeForm(d, c);
+    if (d.open && ses === S) d.close(); if (S.ops[0]) toast(`「${S.ops[0].after.name}」を追加しました`, () => undoOp(S.ops[0]));
   };
   const mount = () => {
     d.querySelector('#b-mid').innerHTML = ctxLine() + sesHtml();
@@ -1265,6 +1273,7 @@ async function barcodeAdd() {
     mount();
     const code = await sp;
     if (!code) {
+      ended = true; if (looking) toast('読んだ品の名前を調べています…');
       if (!d.open || curHid !== hid) return;
       if (next === 'name') return nameDialog();
       d.close(); if (next !== 'import') return;
@@ -1311,13 +1320,13 @@ function nameDialog(name0 = '', memo = '') {
     $('#ok').textContent = nt ? 'それでも追加する' : '追加';
   };
   const put1 = async (name, ex) => {
-    if (busy) return; busy = true; const hid = curHid;
-    const B = await autoB(ex?.name || name, '', ex);
-    busy = false; if (curHid !== hid || !d.open || d.dataset.kind !== 'name') return;
+    if (busy) return; busy = true; const hid = curHid, my = ses, ctx = { ...addCtx };
+    const B = await autoB(ex?.name || name, '', ex, ctx);
+    busy = false; if (curHid !== hid) return; // 待っているあいだに閉じられても、入れた品は保存する
     const same = ex ? items.find((i) => i.id === ex.id) || ex : items.find((i) => norm(i.name) === norm(name));
-    added(same || null, recQty(same || null, addRec({ same, name, add: 1, v: autoPlace(name, same?.id), B, source: 'manual' })));
+    added(same || null, recQty(same || null, addRec({ same, name, add: 1, v: autoPlace(name, same?.id, ctx), B, source: 'manual' })), my);
     if (same) put.add(same.id);
-    return true;
+    return ses === my && inp.isConnected;
   };
   $('#n-form').onsubmit = async (e) => {
     e.preventDefault(); const name = inp.value.trim(); if (!name) return inp.focus();
@@ -1875,7 +1884,12 @@ function shotAdd() {
 // ---------- 品のシート(下から出る。変えたらその場で保存する) ----------
 let sheet = null; // { id, paint(): 家族の更新を映す, flush(): 入力中の欄を保存する }
 function itemSheet(it0) {
-  const d = $('#dlg'), id = it0.id, cur = () => items.find((x) => x.id === id); let op = null, msg = '';
+  const d = $('#dlg'), id = it0.id, cur = () => items.find((x) => x.id === id); let msg = '';
+  // このシートでの操作 [{before, after}]。「元に戻す」で新しい順に1つずつ戻る。量を変えた操作は、閉じたあとも行の「元に戻す」で戻せる
+  // (行の記録は入れ替える。前の「なくなった」を残すと、量を選び直したあとに戻したとき、数が増えてしまう)
+  const ops = [], amount = (o) => !o.after || o.before.qty !== o.after.qty || o.before.lv !== o.after.lv;
+  const toRow = () => { const a = ops.filter(amount); a.length ? rowDone.set(id, a) : rowDone.delete(id); };
+  const note = (o) => { ops.push({ ...o, early: earlyUse([o.before]).length > 0 }); if (amount(o)) toRow(); };
   d.innerHTML = `<div class="shh"><h3 id="dlg-h" tabindex="-1" autofocus></h3><button type="button" class="b" id="cx">閉じる</button></div>
   <div class="lv3" id="s-lv" role="group" aria-label="いまの量"><button type="button" data-lv="ok">ある</button><button type="button" data-lv="low">少ない</button><button type="button" data-lv="none">ない</button></div>
   <div class="smsg"><span id="s-msg" role="status"></span><button type="button" class="link" id="s-undo" hidden>元に戻す</button></div>
@@ -1897,7 +1911,7 @@ function itemSheet(it0) {
   const put = (fn, m = '保存しました', opts) => {
     const i = cur(); if (!i) return;
     const next = fn({ ...i }), after = (+next.qty || 0) !== (+i.qty || 0) ? recQty(i, next, opts) : next;
-    op = { before: i, after }; msg = m; save(after).catch(() => {}); paint();
+    note({ before: i, after }); msg = m; save(after).catch(() => {}); paint();
   };
   const sel = (el, list, v, mk = (a) => `<option value="">決めていない</option>${a.map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join('')}`) => { setHtml(el, mk(!v || list.includes(v) ? list : [...list, v], v)); el.value = v || ''; };
   const fields = { 'f-n': (i) => i.name, 'f-q': (i) => i.qty, 'f-m': (i) => +i.minQty || 0, 'f-b': (i) => +i.buyQty || 1 };
@@ -1905,7 +1919,7 @@ function itemSheet(it0) {
     const i = cur(); if (!i) { if (d.open && d.dataset.kind === 'sheet') { sheet = null; d.close(); toast('この品は、家族が消しました'); } return; }
     $('#dlg-h').textContent = i.name;
     const st = stateOf(i); d.querySelectorAll('[data-lv]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.lv === st));
-    $('#s-msg').textContent = msg; $('#s-undo').hidden = !op;
+    $('#s-msg').textContent = msg; $('#s-undo').hidden = !ops.length;
     const g = isGuess(i), days = expiryDays(i);
     setHtml($('#s-exp'), !i.expiry ? '<span class="sub">入れていません</span>' : g ? `<span class="auto">予測</span> ${dateJa(i.expiry)}ごろ<br><span class="sub">箱に書いてある期限があれば、そちらが正しいです</span>` : `<b>${dateJa(i.expiry)}</b>${days === null ? '' : `<br><span class="${days < 0 ? 'red' : days <= EXPIRY_DAYS ? 'amb' : 'sub'}">${dueText(days)}</span>`}`);
     $('#s-expb').textContent = i.expiry ? '直す' : '入れる';
@@ -1923,11 +1937,11 @@ function itemSheet(it0) {
     if (k === 'f-n' ? !v : v === '') { e.value = e.dataset.v; return; } // 空にしただけなら元に戻す
     e.value = e.dataset.v = k === 'f-n' ? v : String(n);
     if (k === 'f-n') put((i) => ({ ...i, name: v }), '名前を変えました');
-    else if (k === 'f-q') put((i) => ({ ...i, qty: n }), '数を変えました');
+    else if (k === 'f-q') put((i) => ({ ...i, qty: n }), '数を変えました', { keepNoBuy: true });
     else put((i) => ({ ...i, [k === 'f-m' ? 'minQty' : 'buyQty']: n }));
   };
   for (const k of Object.keys(fields)) { $(`#${k}`).onchange = () => commit(k); $(`#${k}`).onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(k); e.target.blur(); } }; }
-  const step = (n) => { commit('f-q'); const i = cur(), qty = Math.max(0, (+i.qty || 0) + n); if (qty !== +i.qty) put((x) => ({ ...x, qty }), '数を変えました'); };
+  const step = (n) => { commit('f-q'); const i = cur(), qty = Math.max(0, (+i.qty || 0) + n); if (qty !== +i.qty) put((x) => ({ ...x, qty }), '数を変えました', { keepNoBuy: true }); };
   $('#f-qm').onclick = () => step(-1); $('#f-qp').onclick = () => step(1);
   $('#s-lv').onclick = (e) => {
     const s = e.target.closest('[data-lv]')?.dataset.lv, i = cur(); if (!s || !i || stateOf(i) === s) return;
@@ -1937,16 +1951,16 @@ function itemSheet(it0) {
       if (x.qty <= 0 && expiryDays(x) < 0 && !(Date.now() - zeroedAt.get(id) < 60000)) putExpiry(r, {}); // 前の品の古い期限は持ち越さない(押し間違いを戻したときは残す)
       return r;
     }, label, { skip: s !== 'none' }); // 「ある/少ない」は数の言い直しなので、買った・使ったの記録には入れない
-    if (s === 'none') { zeroedAt.set(id, Date.now()); rowDone.set(id, [...(rowDone.get(id) || []), { ...op, early: earlyUse([op.before]).length > 0 }]); }
-    if (s !== 'ok' && onList(cur() || op.after)) msg += '。買い物に入れました'; paint(); render();
+    if (s === 'none') zeroedAt.set(id, Date.now());
+    if (s !== 'ok' && onList(cur())) msg += '。買い物に入れました'; paint(); render();
   };
-  $('#s-undo').onclick = () => { const o = op; op = null; msg = '元に戻しました'; if (rowDone.get(id)?.some((x) => x.after === o.after)) rowDone.delete(id); undoOp(o).catch(() => {}); paint(); };
+  $('#s-undo').onclick = () => { const o = ops.pop(); if (!o) return; msg = '元に戻しました'; if (amount(o)) toRow(); undoOp(o).catch(() => {}); paint(); };
   $('#s-want').onchange = (e) => {
     const i = cur(); if (!i) return;
     if (e.target.checked) return put(wantRec, '買い物に入れました');
     if (memoOnly(i)) sheet = null; // 品ごと消えるので、先に閉じる
-    op = offList(i); msg = '買い物から外しました';
-    if (!op.after) { const o = op; d.close(); toast(`「${i.name}」を買い物から外しました`, () => undoOp(o)); } else paint();
+    const o = offList(i); msg = '今回だけ、買い物から外しました';
+    if (!o.after) { d.close(); toast(`「${i.name}」を買い物から外しました`, () => undoOp(o)); } else { note(o); paint(); render(); }
   };
   $('#s-cnt').onchange = (e) => { const on = e.target.checked; put((i) => ({ ...i, cnt: on }), on ? '数をかぞえます' : '数をかぞえません'); };
   $('#f-nb').onchange = (e) => { const on = e.target.checked; put((i) => { if (on) return stopBuying(i); delete i.noBuy; return i; }, on ? '買い物に出さないようにしました' : 'なくなったら買い物に出します'); };

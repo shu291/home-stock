@@ -18,7 +18,7 @@ async function main(base) {
   const br = await L.launch();
   const today = new Date(), iso = (n) => { const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() + n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
   const seed = [
-    L.item({ name: 'ミルクティー', qty: 3, category: '飲み物', location: 'キッチン', future: { keep: 1 } }),
+    L.item({ name: 'ミルクティー', qty: 3, cnt: false, category: '飲み物', location: 'キッチン', future: { keep: 1 } }),
     L.item({ name: '食パン', qty: 1, category: '食品', location: 'キッチン', expiry: iso(2) }),
     L.item({ name: 'シャンプー', qty: 2, category: '美容・ケア', location: '洗面所', minQty: 1 }),
     L.item({ name: 'ハム', qty: 1, category: '食品', location: '冷蔵庫', expiry: iso(1), expirySrc: '予測', expiryLevel: 'mid' }),
@@ -75,7 +75,7 @@ async function main(base) {
   const la0 = JSON.stringify(it.lastAdd); await page.click('[data-lv=none]'); await page.waitForTimeout(100); ok((await one(page, mid)).qty === 0, '13c 「ない」');
   await page.click('[data-lv=ok]'); await page.waitForTimeout(100); it = await one(page, mid);
   ok(it.qty === 1 && JSON.stringify(it.lastAdd) === la0 && !(await page.isChecked('#s-want')), '13d 「ある」は1個。買ったことにはしない');
-  await page.click('#s-undo'); await page.waitForTimeout(100); ok((await one(page, mid)).qty === 0, '13e シートでも元に戻せる'); await page.click('[data-lv=ok]');
+  for (const n of [0, 1, 8]) { await page.click('#s-undo'); await page.waitForTimeout(100); ok((await one(page, mid)).qty === n, `13e シートの「元に戻す」は、1操作ずつ戻る(${n})`); }
   await page.click('#s-cnt'); await page.waitForTimeout(100); ok((await one(page, mid)).cnt === true && (await page.textContent(`${row(mid)} [data-use]`)) === '使った', '13f 数をかぞえるにすると、ボタンが「使った」になる'); await page.click('#s-cnt');
   await page.selectOption('#f-l', '冷蔵庫'); await page.waitForTimeout(100); ok((await one(page, mid)).location === '冷蔵庫', '13g 置き場所を変える');
   await page.fill('#f-n', 'ミルクティー改'); await page.click('#cx'); await shut(page); await page.waitForTimeout(100); ok((await one(page, mid)).name === 'ミルクティー改', '13h 名前を直して閉じるだけで保存される');
@@ -129,8 +129,9 @@ async function main(base) {
   await go(page, 'stock'); await page.click(`${row(mid)} [data-use]`);
   ok(/買い物に入れました/.test(await page.textContent('#live')), '28a 無くなったら、買い物に入れたと知らせる(読み上げ)');
   await go(page, 'shop'); ok((await shop(page)).includes('ミルクティー') && /家にない/.test(await page.textContent(`.li[data-id="${mid}"]`)), '28b ラインの無い品も0個で買い物に出る');
-  await page.click('[data-mode]'); await page.click(`.li[data-id="${mid}"] [data-off]`); await page.waitForTimeout(200); ok(!(await shop(page)).includes('ミルクティー') && !!(await one(page, mid)).noBuy, '28c 外すと「もう買わない」になる');
-  await page.click('#toast button'); await page.waitForTimeout(200); ok((await shop(page)).includes('ミルクティー') && !(await one(page, mid)).noBuy, '28d 元に戻す'); await page.click('[data-mode]');
+  await page.click('[data-mode]'); await page.click(`.li[data-id="${mid}"] [data-off]`); await page.waitForTimeout(200); ok(!(await shop(page)).includes('ミルクティー') && !(await one(page, mid)).noBuy, '28c 「今回だけ外す」で外れる(「もう買わない」は付かない)');
+  await page.click('#toast button'); await page.waitForTimeout(200); ok((await shop(page)).includes('ミルクティー'), '28d 元に戻す');
+  await page.click(`.li[data-id="${mid}"] [data-stop]`); await page.waitForTimeout(200); ok(!(await shop(page)).includes('ミルクティー') && !!(await one(page, mid)).noBuy, '28d2 「もう買わない」で外れる'); await page.click('#toast button'); await page.waitForTimeout(200); ok((await shop(page)).includes('ミルクティー') && !(await one(page, mid)).noBuy, '28d3 元に戻す'); await page.click('[data-mode]');
   await page.fill('#wn', 'テストラップ'); await page.press('#wn', 'Enter'); await page.waitForTimeout(200);
   ok((await shop(page)).includes('テストラップ'), '28e 家に無い物を書き足せる');
   const wid = (await named(page, 'テストラップ')).id, n0 = +(await page.textContent('#shopn'));
@@ -141,7 +142,7 @@ async function main(base) {
   await page.reload(); await page.waitForSelector('.it'); await go(page, 'shop'); ok(!!(await page.$(`.li.done[data-id="${wid}"]`)), '28i 開き直しても残る');
   await page.click(`.li[data-id="${wid}"] [data-undo]`); await page.waitForTimeout(200); ok((await one(page, wid)).qty === 0 && (await shop(page)).includes('テストラップ') && !(await one(page, wid)).lastAdd, '28j 元に戻すと、買うものに戻る');
   await page.fill('#wn', 'テスト消すメモ'); await page.press('#wn', 'Enter'); await page.waitForTimeout(200);
-  await page.click('[data-mode]'); await page.click('[aria-label="テスト消すメモを買い物から外す"]'); await page.waitForTimeout(200); await page.click('[data-mode]');
+  await page.click('[data-mode]'); await page.click('[aria-label="テスト消すメモを今回だけ外す"]'); await page.waitForTimeout(200); await page.click('[data-mode]');
   ok(!(await named(page, 'テスト消すメモ')), '28g 書いただけの品は、外すと在庫にも残らない');
   await page.fill('#wn', '入力中'); await page.click(`.li[data-id="${wid}"]`); await page.waitForTimeout(200); ok((await page.inputValue('#wn')) === '入力中', '28k 描き直しても、書きかけの文字は消えない'); await page.fill('#wn', '');
   // 設定・整理・最近消した品

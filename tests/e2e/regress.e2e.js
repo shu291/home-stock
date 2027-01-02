@@ -55,6 +55,53 @@ const TESTS = {
     await p.click('.fpmore summary'); await p.fill('#fp-nm', 'せんめん'); await p.press('#fp-nm', 'Enter'); await p.click('dialog[open] .b.p'); await L.wait(300); ok((await cg('a')).location === 'せんめん', `改名で品の場所も変わる ${(await cg('a')).location}`);
     await rem('a', { qty: 8 }); await L.wait(150); await p.click('#toast button'); await L.wait(300); const a = await cg('a'); ok(a.location === '洗面所' && a.qty === 8, `取り消し ${a.location}/${a.qty}`);
   },
+  async '1 書いただけの品も、在庫になったら消えない'({ local }) {
+    const { page: p } = await local([I({ id: 'o', name: '油' })]);
+    const memo = async (name) => { await go(p, 'shop'); await p.fill('#wn', name); await p.press('#wn', 'Enter'); await L.wait(150); return (await L.items(p)).find((i) => i.name === name).id; };
+    for (const lv of ['ok', 'low']) {
+      const id = await memo(`ラップ${lv}`); await go(p, 'stock'); await sheet(p, id); await p.click(`[data-lv=${lv}]`); await L.wait(100);
+      let i = await get(p, id); ok(!i.want && !i.memo && (await p.isChecked('#s-want')) === (lv === 'low'), `1a ${lv} にしたら書き足しの印が外れる`); await close(p);
+      await L.wait(SLOW); await p.click(`${row(id)} [data-use]`); await go(p, 'shop'); await p.click('[data-mode]'); await p.click(`.li[data-id="${id}"] [data-off]`); await L.wait(150); await p.click('[data-mode]');
+      ok(!!(await get(p, id)), `1b ${lv}: 使い切って買い物から外しても、品は残る`);
+    }
+    const id = await memo('書いただけ'); await p.click('[data-mode]'); await p.click(`.li[data-id="${id}"] [data-off]`); await L.wait(150); ok(!(await get(p, id)) && (await trash(p)).includes(id), '1c 書いただけの品は消えるが、最近消した品に入る');
+    await p.click('#toast button'); await L.wait(150); ok(!!(await get(p, id)) && !(await trash(p)).includes(id), '1d 元に戻す'); await p.click('[data-mode]');
+    await p.click('#addnav'); await p.click('#b-name'); await p.fill('#f-n', '足して戻す'); await p.click('#ok'); await L.wait(SLOW + 200); const nid = (await L.items(p)).find((i) => i.name === '足して戻す').id; await p.click('#sa-undo'); await L.wait(150); ok((await trash(p)).includes(nid), '1e 追加の取り消しで消えた品も、最近消した品に入る');
+  },
+  async '2 量を選び直したあとの「元に戻す」で、数が増えない'({ local }) {
+    const { page: p } = await local([I({ id: 'x', name: '電池', qty: 12, cnt: false })]);
+    await p.click(`${row('x')} [data-use]`); await sheet(p, 'x'); await p.click('[data-lv=ok]'); await L.wait(100); await close(p); await L.wait(SLOW); ok((await get(p, 'x')).qty === 1, '2a なくなった→ある で1');
+    await p.click(`${row('x')} [data-undo]`); await L.wait(100); ok((await get(p, 'x')).qty === 0, `2b 元に戻すと、選び直す前(0) ${(await get(p, 'x')).qty}`);
+    await sheet(p, 'x', true); if (await p.isHidden('#f-q')) { await p.click('#s-cnt'); } await p.fill('#f-q', '4'); await p.press('#f-q', 'Enter'); await close(p); await L.wait(SLOW); await p.click(`${row('x')} [data-undo]`); await L.wait(100); ok((await get(p, 'x')).qty === 0, `2c 数を直したあとの元に戻すも、増えない ${(await get(p, 'x')).qty}`);
+  },
+  async '3 「少ない」の押し間違いから、元の数に戻せる'({ local }) {
+    const { page: p } = await local([I({ id: 'x', name: '電池', qty: 12, cnt: false })]);
+    await sheet(p, 'x'); await p.click('[data-lv=low]'); await p.click('[data-lv=ok]'); await L.wait(100); ok((await get(p, 'x')).qty === 1, '3a 少ない→ある で1');
+    await p.click('#s-undo'); await p.click('#s-undo'); await L.wait(100); let i = await get(p, 'x'); ok(i.qty === 12 && !i.lv && await p.isHidden('#s-undo'), `3b シートで2回戻すと12 ${i.qty}`);
+    await p.click('[data-lv=low]'); await p.click('[data-lv=ok]'); await close(p); await L.wait(SLOW); await p.click(`${row('x')} [data-undo]`); await L.wait(SLOW); await p.click(`${row('x')} [data-undo]`); await L.wait(100); i = await get(p, 'x'); ok(i.qty === 12 && !(await p.$(`${row('x')} [data-undo]`)), `3c 閉じたあとの行でも12に戻せる ${i.qty}`);
+  },
+  async '4 買い物から外しても、買い足しの数は変わらない'({ local }) {
+    const { page: p } = await local([I({ id: 'x', name: '牛乳', qty: 0, minQty: 2 }), I({ id: 'y', name: '納豆', qty: 1, minQty: 2 }), I({ id: 'z', name: '卵', qty: 0, minQty: 3 })]);
+    const inShop = async (id) => !!(await p.$(`#wlist .li[data-id="${id}"]:not(.done)`));
+    await go(p, 'shop'); await p.click('[data-mode]'); for (const id of ['x', 'y']) { await p.click(`.li[data-id=${id}] [data-off]`); await L.wait(100); } await p.click('.li[data-id=z] [data-stop]'); await L.wait(100);
+    const m = (await L.items(p)).map((i) => i.minQty).join(); ok(m === '2,2,3' && !(await inShop('x')) && !(await inShop('y')) && !(await inShop('z')), `4a 3品とも外れて、買い足しの数はそのまま ${m}`);
+    ok(!(await get(p, 'x')).noBuy && (await get(p, 'z')).noBuy.all, '4b 「今回だけ」と「もう買わない」は別'); await p.click('[data-mode]');
+    await go(p, 'stock'); await sheet(p, 'z', true); ok(await p.isChecked('#f-nb'), '4c もう買わないがオン'); await p.click('#f-nb'); await L.wait(100); ok((await get(p, 'z')).minQty === 3 && await p.isChecked('#s-want'), '4d オフにすると、元の数のまま買い物に戻る'); await close(p);
+    await p.click(`${row('y')} [data-use]`); await go(p, 'shop'); ok(await inShop('y'), '4e 今回だけ外した品は、次に減ったらまた出る');
+  },
+  async '6 名前を調べている間に「終わる」を押しても、読んだ品が入る'({ local }) {
+    const slow = async (p, name) => p.route(/openfoodfacts/, async (r) => { await L.wait(700); await r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(name ? { product: { product_name_ja: name } } : {}) }); });
+    const { page: p } = await local([I({ id: 'o', name: '油' })]); await slow(p, 'テスト緑茶');
+    await typeNo(p, '4901234567894'); await L.wait(150); await p.click('#bx'); await shut(p); ok(!(await L.items(p)).some((i) => i.name === 'テスト緑茶'), '6a まだ調べている');
+    await p.waitForFunction(() => JSON.parse(localStorage.getItem('hs-items')).some((i) => i.name === 'テスト緑茶'), null, { timeout: 9000 }).catch(() => {});
+    ok((await L.items(p)).some((i) => i.name === 'テスト緑茶') && /テスト緑茶/.test(await p.textContent('#toast')), '6b 閉じたあとで入り、知らせる');
+    const { page: p2 } = await local([I({ id: 'o', name: '油' })]); await slow(p2, '');
+    await typeNo(p2, '4901234567894'); await L.wait(150); await p2.click('#bx'); await p2.waitForSelector('#b-form', { timeout: 15000 }); await p2.fill('#b-n', '手で入れた品'); await p2.click('#bok'); await shut(p2); ok((await L.items(p2)).some((i) => i.name === '手で入れた品' && i.barcode === '4901234567894'), '6c 名前が分からなければ、あとから聞いて入れる');
+  },
+  async 'A 2個以上ある品は、数えて1つずつ減る'({ local }) {
+    const { page: p } = await local([I({ id: 'e', name: '卵', qty: 6 })]);
+    ok((await p.textContent(`${row('e')} [data-use]`)) === '使った' && (await p.textContent(`${row('e')} .num`)) === '6', 'A1 6個の卵は数と「使った」'); await p.click(`${row('e')} [data-use]`); await L.wait(100); ok((await get(p, 'e')).qty === 5, 'A2 1回で1つ減る');
+  },
 //NEXT
 };
 

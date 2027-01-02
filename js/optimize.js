@@ -2,7 +2,7 @@
 // 推定なので、履歴が少ないうちは当たらない。使うほど正確になる。
 import { guessClass } from './category.js';
 import { canonCategory, canonLocation, fitLocation, SUB_LOC, CAT_LOC } from './taxonomy.js';
-import { stateOf } from './state.js';
+import { levelOf, stateOf } from './state.js';
 
 const DAY = 86400000;
 
@@ -149,7 +149,7 @@ export function mergeItems(keep, others, now = Date.now()) {
   const keys = [...new Set(all.flatMap((x) => x.srcKeys || []))]; if (keys.length) out.srcKeys = keys;
   // 「メモした品」はどれかにあれば引き継ぐ。「もう買わない」は全部に付いているときだけ残す
   const want = all.find(isWanted)?.want; if (want) out.want = { ...want, t: now }; else delete out.want;
-  if (all.every(isNoBuy)) out.noBuy = { t: now }; else delete out.noBuy;
+  if (all.every(isNoBuy)) out.noBuy = { ...out.noBuy, t: now }; else delete out.noBuy;
   const log = cleanLog(all.flatMap((x) => cleanLog(x.log, now))); delete out.log; if (log.length) out.log = log;
   return out;
 }
@@ -226,10 +226,11 @@ export function autoClassify(item, items = [], opts = {}) {
   return res;
 }
 
-// 足りないか(買い物に出すか)。状態(state.js)が「少ない」か「ない」。買い足しラインが無い品は「もう買わない」= noBuy を除く
+// 足りないか(買い物に出すか)。状態(state.js)が「少ない」か「ない」。「もう買わない」= noBuy と、「今回だけ外す」(0個の品の lv)を除く
 // noBuy: {t}「もう買わない」にした時刻。そのあと数が増えていれば(noBuy を知らない古い版の端末でも)無効
-export const isNoBuy = (i) => !!i.noBuy && !(+i.lastAdd?.t > +i.noBuy.t);
-export const isLow = (i) => stateOf(i) !== 'ok' && (+i.minQty > 0 || !isNoBuy(i));
+// noBuy.all が無いもの(前の版で付けた印)は、これまでどおり買い足しラインが0の品だけに効く
+export const isNoBuy = (i) => !!i.noBuy && !(+i.lastAdd?.t > +i.noBuy.t) && (!!i.noBuy.all || !(+i.minQty > 0));
+export const isLow = (i) => stateOf(i) !== 'ok' && levelOf(i) !== 'ok' && !isNoBuy(i);
 
 // 買い物リストに自分で足した品(want: {t, by})。そのあと数が増えていれば(古い版の端末で足した場合も)買い済み
 export const isWanted = (i) => !!i.want && !(+i.lastAdd?.t > +i.want.t);

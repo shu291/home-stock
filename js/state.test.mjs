@@ -1,6 +1,6 @@
 // 品の状態・取り消し・最近消した品・検索・早めに使うものの検査。  node js/state.test.mjs  (依存なし)
 import assert from 'node:assert/strict';
-import { isCounted, levelOf, stateOf, setLevel, useOne, stopBuying, undoChange, trashAdd } from './state.js';
+import { isCounted, levelOf, stateOf, setLevel, useOne, skipBuying, stopBuying, undoChange, trashAdd } from './state.js';
 import { search, loose } from './search.js';
 import { isLow, isNoBuy, isWanted, withLog, earlyUse, plan } from './optimize.js';
 
@@ -8,8 +8,8 @@ let pass = 0, fail = 0;
 const t = (name, fn) => { try { fn(); pass++; } catch (e) { fail++; console.log(`NG  ${name}\n    ${e.message.split('\n').join('\n    ')}`); } };
 const eq = assert.deepEqual, T = 1_800_000_000_000;
 
-t('数える品: cnt が優先、無ければ minQty>0', () => {
-  eq([{}, { minQty: 1 }, { minQty: 1, cnt: false }, { cnt: true }, { minQty: '2' }].map(isCounted), [false, true, false, true, true]);
+t('数える品: cnt が優先、無ければ minQty>0 か 2個以上', () => {
+  eq([{}, { minQty: 1 }, { minQty: 1, cnt: false }, { cnt: true }, { minQty: '2' }, { qty: 6 }, { qty: 1 }, { qty: 6, cnt: false }].map(isCounted), [false, true, false, true, true, true, false, false]);
 });
 t('状態: 0個はない / ラインの数以下は少ない / それ以外ある', () => {
   eq([{ qty: 0 }, { qty: 1 }, { qty: 1, minQty: 1 }, { qty: 2, minQty: 1 }, { qty: -1 }, {}].map(stateOf), ['none', 'ok', 'low', 'ok', 'none', 'none']);
@@ -26,7 +26,7 @@ t('lv: そのあと品を足していたら(古い版の端末でも)無効', ()
   eq(stateOf({ qty: 1, lv: { s: 'low', q: 1, t: T }, lastAdd: { t: T } }), 'low');
 });
 t('「少ない」: 数えない品は2個以上なら1に、数える品は数を変えない、0個なら1に', () => {
-  const a = setLevel({ qty: 3, x: 9 }, 'low', T); eq(a, { qty: 1, x: 9, lv: { s: 'low', q: 1, t: T } });
+  const a = setLevel({ qty: 3, x: 9, cnt: false }, 'low', T); eq(a, { qty: 1, x: 9, cnt: false, lv: { s: 'low', q: 1, t: T } });
   eq(setLevel({ qty: 3, cnt: true }, 'low', T).qty, 3); eq(stateOf(setLevel({ qty: 3, cnt: true }, 'low', T)), 'low');
   eq(setLevel({ qty: 0 }, 'low', T).qty, 1);
 });
@@ -41,18 +41,26 @@ t('「ない」: 0個。未知の項目は残す・元の品は書き換えな�
   eq(setLevel(i, 'none', T), { qty: 0, future: { a: 1 } }); eq(JSON.stringify(i), s);
 });
 t('一覧のボタン: 数えない品は0、数える品は1つ減る', () => {
-  eq(useOne({ qty: 3 }).qty, 0); eq(useOne({ qty: 3, cnt: true }).qty, 2); eq(useOne({ qty: 0, cnt: true }).qty, 0); eq(useOne({ qty: 2, minQty: 1, cnt: false }).qty, 0);
+  eq(useOne({ qty: 1 }).qty, 0); eq(useOne({ qty: 6 }).qty, 5); eq(useOne({ qty: 3, cnt: false }).qty, 0); eq(useOne({ qty: 3, cnt: true }).qty, 2); eq(useOne({ qty: 0, cnt: true }).qty, 0); eq(useOne({ qty: 2, minQty: 1, cnt: false }).qty, 0);
 });
 t('買い物に出るか: 少ない・ないは出る / もう買わない品は出ない', () => {
   eq(isLow({ qty: 1, lv: { s: 'low', q: 1, t: T } }), true);
   eq(isLow({ qty: 1, lv: { s: 'low', q: 1, t: T }, noBuy: { t: T } }), false);
   eq(isLow({ qty: 0 }), true); eq(isLow({ qty: 0, noBuy: { t: T } }), false);
-  eq(isLow({ qty: 1, minQty: 1, noBuy: { t: T } }), true); // ラインのある品は従来どおり
+  eq(isLow({ qty: 1, minQty: 1, noBuy: { t: T } }), true); // 前の版で付けた印は、ラインのある品には効かない(従来どおり)
 });
-t('もう買わない: ライン付きの品も買い物から外れ、数えるままにする', () => {
-  const a = stopBuying({ qty: 0, minQty: 2, want: { t: T }, k: 1 }, T);
-  eq(a, { qty: 0, minQty: 0, cnt: true, k: 1, noBuy: { t: T } }); eq([isLow(a), isNoBuy(a), isWanted(a), isCounted(a)], [false, true, false, true]);
-  eq('cnt' in stopBuying({ qty: 0, minQty: 0 }, T), false);
+t('「ある/少ない」にしたら、書き足し(want)と、書いただけの品の印(memo)を外す', () => {
+  const i = { qty: 0, want: { t: T }, memo: true, name: 'ラップ' };
+  for (const s of ['ok', 'low']) { const a = setLevel(i, s, T); eq(['want' in a, 'memo' in a, a.qty], [false, false, 1]); } eq(isWanted(setLevel(i, 'none', T)), true);
+});
+t('今回だけ外す: minQty は変えず、次に数が変わるまで買い物に出ない', () => {
+  const a = skipBuying({ qty: 0, minQty: 2, want: { t: T }, k: 1 }, T); eq([a.minQty, a.k, 'want' in a, stateOf(a), isLow(a), isNoBuy(a)], [2, 1, false, 'none', false, false]);
+  eq(isLow({ ...a, qty: 1, lastAdd: { t: T + 1 } }), true); eq(isLow({ ...a, lastAdd: { t: T + 1 } }), true); // 買って、また使い切った(古い版の端末でも)
+  eq(isLow(skipBuying({ qty: 1, minQty: 1 }, T)), false); eq(isLow(useOne(skipBuying({ qty: 1, minQty: 1 }, T))), true);
+});
+t('もう買わない: minQty は変えずに買い物から外れ、やめたら元どおり', () => {
+  const a = stopBuying({ qty: 0, minQty: 2, want: { t: T }, k: 1 }, T); eq([a.minQty, a.k, isLow(a), isNoBuy(a), isWanted(a), isCounted(a)], [2, 1, false, true, false, true]);
+  const { noBuy, ...b } = a; eq([b.minQty, isLow(b)], [2, true]); eq(isLow({ ...a, lastAdd: { t: T + 1 } }), true);
 });
 t('取り消し: 操作の前に戻る', () => {
   const b = { id: 'a', name: '牛乳', qty: 2, minQty: 1, want: { t: 1 }, log: [{ t: 1, d: 2 }] }, { want, ...r } = b;
