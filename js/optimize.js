@@ -2,6 +2,7 @@
 // 推定なので、履歴が少ないうちは当たらない。使うほど正確になる。
 import { guessClass } from './category.js';
 import { canonCategory, canonLocation, fitLocation, SUB_LOC, CAT_LOC } from './taxonomy.js';
+import { stateOf } from './state.js';
 
 const DAY = 86400000;
 
@@ -105,6 +106,13 @@ export function expiryDays(item, now = Date.now()) {
   if (e.getMonth() !== +m[2] - 1) return null;
   const n = new Date(now), today = new Date(n.getFullYear(), n.getMonth(), n.getDate());
   return Math.round((e - today) / DAY);
+}
+
+// 「早めに使うもの」: 在庫があり、期限まで7日以内(切れた品も)。予測・前回からの期限は外れることがあるので出さない
+export const isGuess = (i) => i?.expirySrc === '予測' || i?.expirySrc === '前回';
+export function earlyUse(items, now = Date.now()) {
+  return items.filter((i) => +i.qty > 0 && !isGuess(i)).map((item) => ({ item, days: expiryDays(item, now) }))
+    .filter((x) => x.days !== null && x.days <= EXPIRY_DAYS).sort((a, b) => a.days - b.days || String(a.item.name).localeCompare(String(b.item.name), 'ja'));
 }
 
 // ---- 名前の類似 ----
@@ -218,10 +226,10 @@ export function autoClassify(item, items = [], opts = {}) {
   return res;
 }
 
-// 足りないか。買い足しラインがある品はその数以下。ラインが無い品は使い切ったら(「もう買わない」= noBuy を除く)
+// 足りないか(買い物に出すか)。状態(state.js)が「少ない」か「ない」。買い足しラインが無い品は「もう買わない」= noBuy を除く
 // noBuy: {t}「もう買わない」にした時刻。そのあと数が増えていれば(noBuy を知らない古い版の端末でも)無効
 export const isNoBuy = (i) => !!i.noBuy && !(+i.lastAdd?.t > +i.noBuy.t);
-export const isLow = (i) => (+i.minQty > 0 ? +i.qty <= +i.minQty : (+i.qty || 0) <= 0 && !isNoBuy(i));
+export const isLow = (i) => stateOf(i) !== 'ok' && (+i.minQty > 0 || !isNoBuy(i));
 
 // 買い物リストに自分で足した品(want: {t, by})。そのあと数が増えていれば(古い版の端末で足した場合も)買い済み
 export const isWanted = (i) => !!i.want && !(+i.lastAdd?.t > +i.want.t);
