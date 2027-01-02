@@ -68,7 +68,7 @@ function dialog(id) {
 }
 
 // env: { sync(): createSync の入れ物, items(), status(): {ready, pending, error}, toast(msg, undo), save(item),
-//        rows(items, ctx='loc'): 品目の行のHTML(ctx='cat' なら補助表示が置き場所), rowClick(button): 行の操作(−/＋・編集)をしたら true, edit(item), add(場所名), scan(場所名), ctx(): 追加先 }
+//        rows(items, ctx='loc'): 品目の行のHTML(ctx='cat' なら補助表示が置き場所), rowClick(button): 行の操作(使った・元に戻す・品を開く)をしたら true, edit(item), add(場所名), scan(場所名), ctx(): 入れる場所の指定 }
 export function mountPlan(host, env) {
   const S = { scope: 'house', edit: false, sel: null, zoom: 1, pal: false, more: false, sheet: null };
   let drag = null, pending = false, dragMoved = false, own = 0, destroyed = false, msgT = 0, openerKey = '';
@@ -290,7 +290,7 @@ export function mountPlan(host, env) {
   // ---- クリック・キー ----
   host.addEventListener('click', (e) => {
     if (dragMoved) { dragMoved = false; return; }
-    const rb = e.target.closest('.fpri .it button'); if (rb && main.contains(rb)) { env.rowClick(rb); return; } // 部屋の品の行: −/＋・数量・編集
+    const rb = e.target.closest('.fpri .it button'); if (rb && main.contains(rb)) { env.rowClick(rb); return; } // 部屋の品の行: 使った・元に戻す・品を開く
     const t = e.target.closest('[data-eid],[data-a],.fpc,.fpw'); if (!t || !main.contains(t)) return;
     if (t.dataset.eid) return activate(t.dataset.eid, t.dataset.k);
     const a = t.dataset.a;
@@ -465,8 +465,8 @@ export function mountPlan(host, env) {
     d.classList.add('fps');
     d.innerHTML = `<div class="fpsr"><span class="ic" aria-hidden="true">${ic}</span><div class="grow"><h3 id="fps-h" tabindex="-1">${esc(title)}</h3><div class="sub">${crumb}</div></div><button type="button" class="b" data-x aria-label="閉じる">✕</button></div>`
       + `<div class="fpsb"><b>${s.count}品</b>${pills(s, true)}${estNote(s)}</div>`
-      + `<div class="fpsa"><button type="button" class="b p" data-a="add">＋ ${type === 'spot' ? 'ここに追加' : 'この部屋に追加'}</button><button type="button" class="b" data-a="scan">📷 バーコードで続けて追加</button></div>`
-      + (c?.sticky && c.location === el.name ? '<p class="sub fpfix" role="status">追加先を「' + esc(el.name) + '」に固定しています(追加先バーの「固定をはずす」で戻せます)。</p>' : '')
+      + `<div class="fpsa"><button type="button" class="b p" data-a="add">＋ ${type === 'spot' ? 'ここに追加' : 'この部屋に追加'}</button><button type="button" class="b" data-a="scan">バーコードで追加</button></div>`
+      + (c?.sticky && c.location === el.name ? '<p class="sub fpfix" role="status">これから入れる品は「' + esc(el.name) + '」に入ります(「ほかの入れ方」で変えられます)。</p>' : '')
       + `<div class="fpsl">${s.items.length ? env.rows(s.items) : `<p class="sub fpnone">まだ品がありません。「＋ ${type === 'spot' ? 'ここに追加' : 'この部屋に追加'}」で入れます。</p>`}</div>`;
     d.onclick = (e) => {
       if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); return; }
