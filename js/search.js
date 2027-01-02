@@ -26,6 +26,15 @@ export function findSame(items, name) {
   const c = canon(name), b = c && items.find((i) => canon(i.name) === c); return b ? { item: b, exact: false } : null;
 }
 
+// 「卵、牛乳」のように「、」「,」「，」改行で区切った文字を品名に分ける(空白と「・」は品名に使うので区切らない)
+// 「1,000ml」のような桁区切りと、区切り文字の入った登録済みの品名は、分けない
+export function splitNames(text, items = []) {
+  const s = String(text ?? '').trim(); if (!s) return [];
+  if (items.some((i) => String(i.name ?? '').trim() === s)) return [s];
+  return s.replace(/([0-9０-９])([,，])(?=[0-9０-９]{3}(?![0-9０-９]))/g, (m, n, c) => n + (c === ',' ? '\u0001' : '\u0002')).split(/[、,，\r\n]+/)
+    .map((x) => x.replace(/\u0001/g, ',').replace(/\u0002/g, '，').trim()).filter(Boolean);
+}
+
 // name のどこか一部が、q と1文字違い(違う・足りない・余分)までで一致するか
 function near(q, name) {
   const a = [...q], b = [...name]; let prev = b.map(() => 0); prev.push(0);

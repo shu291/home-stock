@@ -1,7 +1,7 @@
 // 品の状態・取り消し・最近消した品・検索・早めに使うものの検査。  node js/state.test.mjs  (依存なし)
 import assert from 'node:assert/strict';
 import { isCounted, levelOf, stateOf, setLevel, useOne, skipBuying, stopBuying, undoChange, trashAdd } from './state.js';
-import { search, loose, findSame } from './search.js';
+import { search, loose, findSame, splitNames } from './search.js';
 import { isLow, isNoBuy, isWanted, withLog, earlyUse, plan } from './optimize.js';
 
 let pass = 0, fail = 0;
@@ -99,6 +99,10 @@ t('検索: 表記違い(漢字・かな・よく使う別の言い方)でも見�
 t('同じ品か: ぴったり > 表記違い。別の品はまとめない', () => {
   const L = [{ name: '卵' }, { name: '醤油' }, { name: 'ラップ' }, { name: '牛乳 1L' }, { name: 'ごま' }, { name: '歯磨き粉' }], f = (n) => { const r = findSame(L, n); return r && [r.item.name, r.exact]; };
   for (const [n, w] of [['たまご', ['卵', false]], [' 卵 ', ['卵', true]], ['しょうゆ', ['醤油', false]], ['サランラップ', ['ラップ', false]], ['ハミガキ', ['歯磨き粉', false]], ['牛乳', null], ['ごま油', null], ['歯ブラシ', null], ['卵焼き', null], ['', null]]) eq(f(n), w, n);
+});
+t('品名を区切る: 「、」「,」「，」改行だけ。空白・「・」・桁区切り・登録済みの名前では分けない', () => {
+  for (const [s, w] of [['卵、牛乳,パン，米\n酢\r\n塩', ['卵', '牛乳', 'パン', '米', '酢', '塩']], [' 卵 、、 牛乳、', ['卵', '牛乳']], ['ポン酢・ゆず 360ml', ['ポン酢・ゆず 360ml']], ['水 1,000ml', ['水 1,000ml']], ['水 1，000ml、茶', ['水 1，000ml', '茶']], ['卵2,牛乳', ['卵2', '牛乳']], ['電池,100均の皿', ['電池', '100均の皿']], ['卵', ['卵']], ['、', []], ['', []], [null, []]]) eq(splitNames(s), w, s);
+  eq(splitNames('パン、6枚', [{ name: 'パン、6枚' }]), ['パン、6枚']);
 });
 t('早めに使うもの: 手入力・写真(と印のない古い品)の期限だけ。予測・前回・在庫なしは出さない', () => {
   const now = new Date(2027, 0, 2, 12).getTime(), mk = (name, expiry, expirySrc, qty = 1) => ({ id: name, name, qty, expiry, expirySrc });
