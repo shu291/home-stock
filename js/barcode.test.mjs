@@ -178,12 +178,14 @@ function harness(handlers, extra = {}) {
   const calls = []; let t = 5e9;
   const fetch = async (url) => {
     url = String(url); calls.push(url);
-    const h = handlers.find(([re]) => re.test(url)); const r = h ? await h[1](url, calls.filter((c) => h[0].test(c)).length) : { status: 404, body: {} };
+    // 製品データベースは、/ichibaproduct/ を指定した検査だけが応答を決める(指定がなければ 0 件)
+    const db = /ichibaproduct/.test(url), match = (re, u) => re.test(u) && /ichibaproduct/.test(u) === /ichibaproduct/.test(re.source);
+    const h = handlers.find(([re]) => match(re, url)); const r = h ? await h[1](url, calls.filter((c) => match(h[0], c)).length) : db ? { status: 200, body: { Products: [] } } : { status: 404, body: {} };
     return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.body };
   };
   const waits = [];
   const lk = createLookup({ fetch, rakutenApi: { applicationId: 'APP', accessKey: 'KEY' }, storage: mem(), now: () => t, sleep: async (ms) => { waits.push(ms); t += ms; }, online: () => true, ...extra });
-  return { lk, calls, waits, advance: (ms) => { t += ms; }, rakutenCalls: () => calls.filter((c) => /rakuten/.test(c)).length };
+  return { lk, calls, waits, advance: (ms) => { t += ms; }, rakutenCalls: () => calls.filter((c) => /ichibams/.test(c)).length };
 }
 const JP = '4901301230874';
 { // 店内コード → 外部通信なし
@@ -264,7 +266,7 @@ const JP = '4901301230874';
   const t0 = []; let tt = 0;
   const lk = createLookup({ fetch: async (u) => { if (/rakuten/.test(u)) t0.push(tt); return { ok: true, status: 200, json: async () => (/rakuten/.test(u) ? rkBody([]) : {}) }; }, rakutenApi: { applicationId: 'A', accessKey: 'K' }, storage: mem(), now: () => tt, sleep: async (ms) => { tt += ms; }, online: () => true });
   await Promise.all(['4901301230874', '4902011729245', '4903301073093', '4901480095417'].map((c) => lk.lookup(c)));
-  ok(t0.length === 4 && t0.every((x, i) => i === 0 || x - t0[i - 1] >= 1100), `連続スキャンでも楽天は1.1秒以上あけて呼ぶ: ${t0}`);
+  ok(t0.length === 8 && t0.every((x, i) => i === 0 || x - t0[i - 1] >= 1100), `連続スキャンでも楽天は1.1秒以上あけて呼ぶ: ${t0}`);
 }
 
 // ---------- 見つからないときの候補(OCR の行) ----------
@@ -316,6 +318,19 @@ ok(nameCandidates(Array.from({ length: 30 }, (_, i) => L(`商品${'ABCDEFGHIJ'[i
   const h = makeGuard(1500, 3000); h.mark(C, t0);
   ok(h.blocked(C, t0 + 1600) && !h.blocked(C, t0 + 1600 + 1500 + 1500) && !h.blocked(C, t0 + 9000), 'guard: 一度離れても、直前から3秒以内は通さない(離れて戻ると通る)');
   const k = makeGuard(); k.mark(C, t0); ok(!k.blocked(C, t0 + 60000), 'guard: 長く映らなければ通す(フォーム中など)');
+}
+
+{ // 製品データベースで見つかれば、出品検索はしない
+  const h = harness([[/ichibaproduct/, () => ({ status: 200, body: { Products: [{ productCode: JP, productName: 'サランラップ 30cm*20m(1本入)' }] } })], [/open\w+facts/, () => ({ status: 404, body: {} })]]);
+  const r = await h.lk.lookup(JP); eq([r.name, r.from], ['サランラップ 30cm*20m', 'rakuten'], '製品データベースの名前を使う'); eq(h.rakutenCalls(), 0, '出品検索は呼ばない');
+}
+{ // 番号が違う製品は使わず、出品検索へ
+  const h = harness([[/ichibaproduct/, () => ({ status: 200, body: { Products: [{ productCode: '4900000000000', productName: '別の品' }] } })], [/rakuten/, () => ({ status: 200, body: rkBody([`花王 ニュービーズ ${JP}`]) })], [/open\w+facts/, () => ({ status: 404, body: {} })]]);
+  eq((await h.lk.lookup(JP)).name, '花王 ニュービーズ', '番号が一致しない製品は使わない');
+}
+{ // 製品データベースが混雑でも、出品検索で見つかる。見つからなければ「登録なし」と覚えない
+  const h = harness([[/ichibaproduct/, () => ({ status: 429, body: {} })], [/rakuten/, () => ({ status: 200, body: rkBody([]) })], [/open\w+facts/, () => ({ status: 404, body: {} })]]);
+  eq((await h.lk.lookup(JP)).reason, 'error', '混雑は error'); eq(h.lk.cache.get(JP), null, '見つからないとは保存しない');
 }
 
 console.log(`${pass} passed, ${fail} failed (total ${pass + fail})`);

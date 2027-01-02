@@ -117,3 +117,11 @@ export function gbooksName(v) {
 }
 
 // 雑誌(491)の出品名: 【中古】や [雑誌] などを除く(tidyName が行う)。号・発売日(2024年 7/13号)は残す
+
+// 楽天の製品データベース(Product/Search)の応答から、この番号の製品名を返す。番号が一致しないものは使わない
+export function pickProduct(json, code) {
+  const list = (json?.Products || json?.products || []).map((x) => x.Product || x.product || x);
+  const p = list.find((x) => String(x?.productCode || '') === code);
+  const n = String(p?.productName || '').normalize('NFKC').replace(/\s+/g, ' ').replace(/\s*\(1(?:本|個|袋|箱|パック|枚)(?:入り?)?\)$/, '').trim(); // 末尾の「(1本入)」は要らない
+  return Array.from(n).slice(0, 60).join('');
+}
