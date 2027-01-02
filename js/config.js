@@ -9,5 +9,8 @@ export const firebaseConfig = {
 // Gmail連携用 Google OAuth クライアントID(ウェブアプリ用)。空ならGmail取り込みは非表示。
 export const googleClientId = "";
 
+// Yahoo!ショッピングの商品名検索(任意)の中継 URL(relay/ を参照)。空なら Yahoo! は使わない。
+export const yahooRelayUrl = "";
+
 // 楽天ウェブサービス(商品名の検索用・任意)。空なら Open Food Facts だけで検索する。
 export const rakutenApi = { applicationId: "874b8348-a98b-437b-a703-222bcebb8e6b", accessKey: "pk_lrndQCDJMBA5cc3FZk1TKfyZdvNbDgLipTPTNvWwk9X" };

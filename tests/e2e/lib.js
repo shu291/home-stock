@@ -5,7 +5,7 @@ const { execFileSync, spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const CFG = 'export const firebaseConfig = { apiKey: "", authDomain: "", projectId: "", appId: "" }; export const googleClientId = ""; export const rakutenApi = { applicationId: "", accessKey: "" };\n';
+const CFG = 'export const firebaseConfig = { apiKey: "", authDomain: "", projectId: "", appId: "" }; export const googleClientId = ""; export const yahooRelayUrl = ""; export const rakutenApi = { applicationId: "", accessKey: "" };\n';
 const ZX_URL = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
 
 // 作業コピー(追跡中+未追跡の、無視されないファイル)を作り、js/config.js をお試しモード用に差し替えて配信する

@@ -3,7 +3,7 @@
 //  - 楽天は直列キュー+最小間隔(約1リクエスト/秒の制限に合わせる)。429/503 は1回だけ待って再試行
 //  - 結果は端末内(localStorage)に保存: 見つかった名前は長く、見つからなかった結果は短く。上限件数あり。通信の失敗は保存しない
 import { normalizeScan, classify, noLookup, sourcePlan } from './lookup-code.js';
-import { pickRakuten, pickProduct, offName, bookName, gbooksName } from './lookup-name.js';
+import { pickRakuten, pickProduct, pickYahoo, offName, bookName, gbooksName } from './lookup-name.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 86400000;
@@ -50,15 +50,25 @@ const FACTS = { off: 'world.openfoodfacts.org', obf: 'world.openbeautyfacts.org'
 export function createLookup(opt = {}) {
   const doFetch = opt.fetch || ((...a) => globalThis.fetch(...a));
   const rk = opt.rakutenApi || {};
+  const relay = opt.yahooRelayUrl || ''; // Yahoo! はブラウザから直接呼べないので、中継(relay/)を通す
   const wait = opt.sleep || sleep;
   const now = opt.now || (() => Date.now());
   const queue = opt.queue || createQueue({ minGap: opt.minGap ?? 1100, now, wait });
+  const yqueue = createQueue({ minGap: opt.minGap ?? 1100, now, wait }); // Yahoo! も1秒1回まで
   const cache = opt.cache || createCache({ storage: opt.storage, now });
   const timeout = (ms) => { try { return AbortSignal.timeout(ms); } catch { return undefined; } };
   const online = opt.online || (() => globalThis.navigator?.onLine !== false);
   const json = async (url, ms = 6000) => doFetch(url, { signal: timeout(ms) });
 
   const S = {
+    async yahoo(code) {
+      const r = await yqueue(() => json(`${relay}?jan=${code}`, 6000));
+      if (!r.ok) return { st: 'err' };
+      const j = await r.json();
+      if (!Array.isArray(j?.hits)) return { st: 'err' };
+      const out = {}, name = pickYahoo(j, code, { out });
+      return { st: 'ok', name, approx: !!out.approx };
+    },
     async openbd(code) {
       const r = await json(`https://api.openbd.jp/v1/get?isbn=${code}`, 5000);
       if (!r.ok) return { st: 'err' };
@@ -122,6 +132,8 @@ export function createLookup(opt = {}) {
     if (inflight.has(code)) return inflight.get(code);
     const p = (async () => {
       const plan = sourcePlan(kind);
+      // 中継の URL があるときだけ、楽天の次に Yahoo! を足す(本・雑誌は対象外)
+      if (relay && !['isbn', 'magazine'].includes(kind)) plan.splice(plan.indexOf('rakuten') + 1, 0, 'yahoo');
       const runs = plan.map((k) => safe(k, code)); // 同時に始め、結果は優先順に見る
       let err = false, skip = false;
       for (let i = 0; i < plan.length; i++) {

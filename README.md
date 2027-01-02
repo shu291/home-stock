@@ -55,6 +55,11 @@
 - 検索結果は端末内(localStorage)に保存します(見つかった名前は90日、見つからなかった結果は1日。最大300件)。楽天は1秒以上あけて呼び、429/503は1回だけ待って再試行します
 - 読み取れない形式: GS1 DataBar(生鮮・値引きシール)、UPC-E(iPhone のブラウザの読み取り部品では読めない)、QR・Code128。番号の手入力(8・12・13・14桁。UPC-E・GTIN-14 は自動で変換)は使えます
 
+Yahoo!ショッピングも検索先にできます(任意)。ブラウザから直接は呼べないので、`relay/` の中継を使います。
+1. [Yahoo!デベロッパーネットワーク](https://e.developer.yahoo.co.jp/dashboard/)でアプリを登録し、Client ID を取る
+2. `relay/` を Netlify に公開し、環境変数 `YAHOO_APP_ID` に Client ID を入れる
+3. `js/config.js` の `yahooRelayUrl` に `https://<サイト名>.netlify.app/.netlify/functions/yahoo` を貼る
+
 日用品を出すには楽天の設定が必要です(なくても動きますが、日本の日用品は見つからないことが多くなります):
 1. https://webservice.rakuten.co.jp/ でアプリを登録し、`applicationId` と `accessKey` を取得
 2. アプリの「WebサイトURL」に公開URL(`https://<ユーザー名>.github.io/`)を登録(未登録だと403になります。その場合は「見つからない」ではなく検索対象外として扱い、結果を保存しません)
