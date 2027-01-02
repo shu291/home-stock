@@ -1,7 +1,7 @@
 // 品の状態・取り消し・最近消した品・検索・早めに使うものの検査。  node js/state.test.mjs  (依存なし)
 import assert from 'node:assert/strict';
 import { isCounted, levelOf, stateOf, setLevel, useOne, skipBuying, stopBuying, undoChange, trashAdd } from './state.js';
-import { search, loose } from './search.js';
+import { search, loose, findSame } from './search.js';
 import { isLow, isNoBuy, isWanted, withLog, earlyUse, plan } from './optimize.js';
 
 let pass = 0, fail = 0;
@@ -90,6 +90,15 @@ t('検索: 1文字違いは「もしかして」。短い言葉・2文字違い�
   for (const q of ['シャンブー', 'しゃぷー', 'シャンンプー', 'たまこ']) { const r = search(N, q); eq(r.hits.length, 0, q); eq(r.maybe.length, 1, q); }
   eq(names(search(N, 'シャンブー').maybe), 'シャンプー');
   for (const q of ['ざだ', 'チョコレート']) { const r = search(N, q); eq([r.hits.length, r.maybe.length], [0, 0], q); }
+});
+t('検索: 表記違い(漢字・かな・よく使う別の言い方)でも見つかる', () => {
+  const L = ['卵 10個入り', 'しょうゆ', '歯磨き粉', 'サランラップ 30cm', 'トイレットペーパー', '単3電池', '玉ねぎ', '食器用洗剤', 'シャンプー'].map((name) => ({ name }));
+  for (const [q, want] of [['たまご', 0], ['タマゴ', 0], ['玉子', 0], ['醤油', 1], ['しょう油', 1], ['ハミガキ', 2], ['はみがき粉', 2], ['ラップ', 3], ['クレラップ', 3], ['トイペ', 4], ['乾電池', 5], ['タマネギ', 6], ['台所洗剤', 7]]) eq(names(search(L, q).hits), L[want].name, q);
+  eq(search(L, '塩').hits.length, 0);
+});
+t('同じ品か: ぴったり > 表記違い。別の品はまとめない', () => {
+  const L = [{ name: '卵' }, { name: '醤油' }, { name: 'ラップ' }, { name: '牛乳 1L' }, { name: 'ごま' }, { name: '歯磨き粉' }], f = (n) => { const r = findSame(L, n); return r && [r.item.name, r.exact]; };
+  for (const [n, w] of [['たまご', ['卵', false]], [' 卵 ', ['卵', true]], ['しょうゆ', ['醤油', false]], ['サランラップ', ['ラップ', false]], ['ハミガキ', ['歯磨き粉', false]], ['牛乳', null], ['ごま油', null], ['歯ブラシ', null], ['卵焼き', null], ['', null]]) eq(f(n), w, n);
 });
 t('早めに使うもの: 手入力・写真(と印のない古い品)の期限だけ。予測・前回・在庫なしは出さない', () => {
   const now = new Date(2027, 0, 2, 12).getTime(), mk = (name, expiry, expirySrc, qty = 1) => ({ id: name, name, qty, expiry, expirySrc });

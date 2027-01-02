@@ -16,7 +16,7 @@ const openScan = async (page) => { await page.click('#addnav'); await page.waitF
 const nameAdd = async (page) => { await openScan(page); await page.click('#b-name'); await page.waitForSelector('#n-form'); };
 const addName = async (page, name) => { await nameAdd(page); await page.fill('#f-n', name); await page.click('#ok'); await page.waitForSelector('#sar:not([hidden])'); await page.click('#cx'); await shut(page); };
 const settings = async (page, box) => { await page.click('#tabs [data-tab=stock]'); await page.click('[data-go=family]'); await page.click(`${box} > summary`); };
-const openSheet = async (page, id) => { await page.click(`#lst .it[data-id="${id}"] [data-edit]`); await page.click('#s-more > summary'); };
+const openSheet = async (page, id) => { await page.click(`#view .it[data-id="${id}"] [data-edit]`); await page.click('#s-more > summary'); };
 const setQty = async (page, id, q) => { await openSheet(page, id); await page.fill('#f-q', String(q)); await page.press('#f-q', 'Enter'); await page.click('#cx'); await shut(page); };
 const typeNo = async (page, n) => { if (!(await page.isVisible('#bn'))) await page.click('#b-man > summary'); await page.fill('#bn', n); };
 const shut = (p) => p.waitForFunction(() => !document.getElementById('dlg').open);
@@ -133,10 +133,10 @@ async function main(base) {
     await asUser(page, U.a);
     const get = async () => (await L.items(page)).find((i) => i.name === '洗剤');
     const before = await get();
-    await page.click('#lst .it[data-id="i-洗剤"] [data-use]');
+    await page.click('#view .it[data-id="i-洗剤"] [data-use]');
     let it = await get();
     ok(it.qty === 1 && JSON.stringify(it.lastAdd) === JSON.stringify(before.lastAdd), '減らしても lastAdd はそのまま');
-    await page.waitForTimeout(SLOW); await page.click('#lst .it[data-id="i-洗剤"] [data-undo]'); await page.waitForTimeout(150);
+    await page.waitForTimeout(SLOW); await page.click('#view .it[data-id="i-洗剤"] [data-undo]'); await page.waitForTimeout(150);
     it = await get(); ok(it.qty === 2 && JSON.stringify(it.lastAdd) === JSON.stringify(before.lastAdd), '減らしたあと Undo しても lastAdd はそのまま');
     await openSheet(page, 'i-洗剤'); await page.click('#f-qp');
     it = await get(); ok(it.qty === 3 && it.lastAdd.by === 'A' && it.lastAdd.u === 'u-a' && it.lastAdd.n === 1 && it.lastAdd.t > before.lastAdd.t, `＋で lastAdd が更新される ${JSON.stringify(it.lastAdd)}`);

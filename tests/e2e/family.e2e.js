@@ -33,7 +33,7 @@ async function main(base) {
     // --- 家族の変更と、入力中の文字 ---
     await page.fill('#q', 'A家'); await remote(page, path(H1, 'a2'), { name: 'A家の米 5kg' }); await page.waitForTimeout(150);
     ok((await page.inputValue('#q')) === 'A家' && /米 5kg/.test(await names(page)), '検索中に家族が変えても、検索の文字は消えず、一覧は新しくなる'); await page.click('#qx');
-    await page.click(`${row('a1')} [data-edit]`); await page.click('#s-more > summary'); await page.fill('#f-n', '書きかけ');
+    await page.click(`${row('a1')} [data-edit]`); await page.click('#s-more > summary'); await page.click('#s-nm'); await page.fill('#f-n', '書きかけ');
     await remote(page, path(H1, 'a1'), { qty: 5, location: 'パントリー' }); await page.waitForTimeout(150);
     ok((await page.inputValue('#f-n')) === '書きかけ' && (await page.inputValue('#f-q')) === '5' && (await page.inputValue('#f-l')) === 'パントリー', 'シートを開いている間の家族の変更が映り、書きかけの名前は消えない');
     await page.click('#cx'); await page.waitForTimeout(150); let a = await cur('a1'); ok(a.name === '書きかけ' && a.qty === 5 && a.location === 'パントリー', '閉じると名前だけ保存され、家族の変更は残る');

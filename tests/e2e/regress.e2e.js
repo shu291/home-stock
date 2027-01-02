@@ -1,7 +1,7 @@
 // 直した不具合が戻っていないかの検査(データが壊れる・二重になる)。  node tests/e2e/regress.e2e.js  (README 参照)
 const L = require('./lib.js');
 const T = L.suite('regress'), ok = T.ok, I = L.item;
-const SLOW = 650, H = 'HOUSEAAAAA', row = (id) => `#lst .it[data-id="${id}"]`;
+const SLOW = 650, H = 'HOUSEAAAAA', row = (id) => `#view .it[data-id="${id}"]`;
 const shut = (p) => p.waitForFunction(() => !document.getElementById('dlg').open);
 const get = async (p, id) => (await L.items(p)).find((i) => i.id === id);
 const go = (p, t) => p.click(`#tabs [data-tab=${t}]`);
@@ -15,7 +15,7 @@ const TESTS = {
   async '7 続けて操作しても、前の変更を消さない(届くのが遅い家族共有)'({ cloud }) {
     for (const lag of [0, 50, 150, 300]) {
       const { page: p, cg } = await cloud([{ id: 'x', name: '米', qty: 5, cnt: true }], lag);
-      await sheet(p, 'x', true); if (await p.$('#s-nm')) await p.click('#s-nm'); await p.fill('#f-n', '新しい名前'); await p.click('#f-qp', { delay: 80 }); await p.click('#f-qp'); await p.click('#f-qp'); await L.wait(900);
+      await sheet(p, 'x', true); await p.click('#s-nm'); await p.fill('#f-n', '新しい名前'); await p.click('#f-qp', { delay: 80 }); await p.click('#f-qp'); await p.click('#f-qp'); await L.wait(900);
       const i = await cg('x'); ok(i.name === '新しい名前' && i.qty === 8, `7 遅れ${lag}ms: 名前も数も残る ${i.name}/${i.qty}`); await close(p);
       await p.click(`${row('x')} [data-use]`); await p.click(`${row('x')} [data-use]`); await L.wait(900); ok((await cg('x')).qty === 6, `7b 遅れ${lag}ms: 一覧で「使った」を2回 ${(await cg('x')).qty}`);
       await p.context().close();
@@ -102,7 +102,28 @@ const TESTS = {
     const { page: p } = await local([I({ id: 'e', name: '卵', qty: 6 })]);
     ok((await p.textContent(`${row('e')} [data-use]`)) === '使った' && (await p.textContent(`${row('e')} .num`)) === '6', 'A1 6個の卵は数と「使った」'); await p.click(`${row('e')} [data-use]`); await L.wait(100); ok((await get(p, 'e')).qty === 5, 'A2 1回で1つ減る');
   },
-//NEXT
+  async 'B 表記違いで見つかり、二重に入らない'({ local }) {
+    const { page: p } = await local([I({ id: 'e', name: '卵', qty: 1, location: '冷蔵庫', barcode: '4909876543214' }), I({ id: 's', name: '醤油', qty: 0 }), I({ id: 'w', name: 'ラップ', qty: 1 })], { names: { 4901234567894: 'サランラップ' } });
+    const find = async (q) => { await p.fill('#q', q); return p.$$eval('#lst > .it .nm', (a) => a.map((e) => e.textContent).join()); };
+    for (const [q, n] of [['たまご', '卵'], ['玉子', '卵'], ['しょうゆ', '醤油'], ['サランラップ', 'ラップ']]) { const r = await find(q); ok(r === n && !/もしかして/.test(await p.textContent('#lst')), `B1 ${q} → ${r}`); } await p.click('#qx');
+    await p.click('#addnav'); await p.click('#b-name'); await p.fill('#f-n', 'たまご'); ok(/もうあります: 卵/.test(await p.textContent('#f-dup')), 'B2 「もうあります: 卵」'); await p.click('#ok'); await L.wait(300);
+    ok((await get(p, 'e')).qty === 2 && (await L.items(p)).length === 3, 'B3 卵に足される(二重に登録しない)');
+    await p.fill('#f-n', '玉子'); await p.click('[data-other]'); await p.click('#ok'); await L.wait(300); ok((await L.items(p)).some((i) => i.name === '玉子' && i.qty === 1) && (await get(p, 'e')).qty === 2, 'B4 「別の品として入れる」も選べる'); await close(p);
+    await go(p, 'shop'); await p.fill('#wn', 'しょうゆ'); await p.press('#wn', 'Enter'); await L.wait(150); ok(!!(await get(p, 's')).want && !(await L.items(p)).some((i) => i.name === 'しょうゆ'), 'B5 買い物に書き足すときも同じ品にする');
+    await typeNo(p, '4901234567894'); await p.waitForSelector('#b-form'); await p.waitForFunction(() => /もうあります: ラップ/.test(document.querySelector('#b-dup').textContent)); await p.click('#bok'); await L.wait(300); const w = await get(p, 'w'); ok(w.qty === 2 && w.barcode === '4901234567894', `B6 バーコードで名前が表記違いなら、聞いてから足す ${w.qty}`); await p.click('#bx'); await shut(p);
+  },
+  async 'C 予測の期限は、行に控えめに出す(上の枠と件数には出さない)'({ local }) {
+    const g = (id, name, n) => I({ id, name, qty: 1, location: '冷蔵庫', expiry: iso(n), expirySrc: '予測', expiryLevel: 'low' });
+    const { page: p } = await local([g('a', 'ハム', -2), g('b', '豆腐', 3), g('c', 'バター', 60)]); const t = (id) => p.textContent(row(id));
+    ok(/期限の目安を過ぎたかも/.test(await t('a')) && /期限の目安が近い/.test(await t('b')) && !/期限/.test(await t('c')), 'C1 行の文字'); ok(!(await p.$('#early .it')) && !(await p.$(`${row('a')} .red, ${row('a')} .amb`)), 'C2 上の枠に出さず、色も付けない');
+  },
+  async 'E 上の枠に出した品を、「すべて」の一覧で繰り返さない'({ local }) {
+    const { page: p } = await local([1, 2, 3, 4].map((n) => I({ id: `e${n}`, name: `品${n}`, location: '冷蔵庫', expiry: iso(n) })).concat(I({ id: 'z', name: '米', location: 'キッチン' })));
+    const ids = (s) => p.$$eval(`${s} .it`, (a) => a.map((e) => e.dataset.id).join());
+    ok((await ids('#early')) === 'e1,e2,e3' && (await ids('#lst')) === 'e4,z', `E1 枠の3品は下に出ず、枠に入らない品は下に出る ${await ids('#lst')}`);
+    await p.click('[data-a=early]'); ok((await ids('#lst')) === 'z', 'E2 全部見ると、4品とも上だけ'); await p.click('#locs [data-l="冷蔵庫"]'); ok((await ids('#lst')) === 'e1,e2,e3,e4', 'E3 場所で絞ると、下にも出る'); await p.click('#locs [data-l=""]');
+    await p.fill('#q', '品1'); ok((await ids('#lst')) === 'e1', 'E4 検索では出る'); await p.click('#qx'); await p.click('#early .it[data-id=e1] [data-use]'); await L.wait(SLOW); ok((await ids('#early')).includes('e1') && !(await ids('#lst')).includes('e1'), 'E5 枠で「なくなった」を押しても、枠に残る'); await p.click('#early .it[data-id=e1] [data-undo]'); await L.wait(100); ok((await get(p, 'e1')).qty === 1, 'E6 元に戻せる');
+  },
 };
 
 (async () => {

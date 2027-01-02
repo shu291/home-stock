@@ -2,7 +2,7 @@
 const L = require('./lib.js');
 const T = L.suite('smoke'), ok = T.ok;
 const shut = (p) => p.waitForFunction(() => !document.getElementById('dlg').open);
-const list = (page) => page.$$eval('#lst > section .it .nm, #lst > .it .nm', (a) => a.map((e) => e.textContent)); // いま家にある品(または検索結果)
+const list = (page) => page.$$eval('#early:not([hidden]) .it .nm, #lst > section .it .nm, #lst > .it .nm', (a) => a.map((e) => e.textContent)); // いま家にある品(または検索結果)
 const shop = (page) => page.$$eval('#wlist .li:not(.done) .nm', (a) => a.map((e) => e.firstChild.textContent));
 const one = async (page, id) => (await L.items(page)).find((i) => i.id === id);
 const named = async (page, name) => (await L.items(page)).find((i) => i.name === name);
@@ -10,7 +10,7 @@ const go = (page, t) => page.click(`#tabs [data-tab=${t}]`);
 const settings = async (page) => { await go(page, 'stock'); await page.click('[data-go=family]'); };
 const nameAdd = async (page) => { await page.click('#addnav'); await page.click('#b-name'); await page.waitForSelector('#f-n'); };
 const other = async (page) => { await page.click('#addnav'); await page.click('#b-etc'); await page.waitForSelector('#pst'); };
-const sheet = async (page, id, more) => { await page.click(`#lst .it[data-id="${id}"] [data-edit]`); await page.waitForSelector('#s-lv'); if (more) await page.click('#s-more > summary'); };
+const sheet = async (page, id, more) => { await page.click(`#view .it[data-id="${id}"] [data-edit]`); await page.waitForSelector('#s-lv'); if (more) await page.click('#s-more > summary'); };
 const typeNo = async (page, n) => { if (!(await page.isVisible('#bn'))) await page.click('#b-man > summary'); await page.fill('#bn', n); await page.click('#bg'); };
 const SLOW = 650; // 「元に戻す」は、続けて2回触ったときの誤操作を防ぐため、押してから0.5秒は効かない
 
@@ -29,7 +29,7 @@ async function main(base) {
   const nav = await page.$$eval('#tabs button', (a) => a.map((e) => e.innerText.replace(/\s+/g, ' ').trim()));
   ok(nav.length === 3 && nav[0] === '家にあるもの' && nav[1] === 'バーコードで追加' && /^買い物/.test(nav[2]) && !!(await page.$('.top [data-go=family]')), `2 下のメニューは3つ・右上に設定 ${nav}`);
   ok((await list(page)).length === 4, `3 家にあるものに4品 ${await list(page)}`);
-  const btns = await page.$$eval('#lst .it', (a) => a.map((r) => r.querySelectorAll('.b').length));
+  const btns = await page.$$eval('#view .it', (a) => a.map((r) => r.querySelectorAll('.b').length));
   ok(btns.every((n) => n === 1), `3b 1行のボタンは1つだけ ${btns}`);
   const early = await page.$$eval('#early .it .nm', (a) => a.map((e) => e.textContent));
   ok(early.join() === '食パン' && /あと2日/.test(await page.textContent('#early')), `3c 「早めに使うもの」は表示のある期限だけ(予測のハムは出ない) ${early}`);
@@ -57,7 +57,7 @@ async function main(base) {
   await page.click('#cx'); await shut(page);
   ok((await list(page)).includes('テスト洗濯洗剤') && (await list(page)).includes('つづけて1') && (await list(page)).includes('つづけて2'), '8e 一覧に出る');
   // 一覧のボタン: 数える品は「使った」、数えない品は「なくなった」。その場に残って元に戻せる
-  const sid = 'i-シャンプー', mid = 'i-ミルクティー', row = (id) => `#lst .it[data-id="${id}"]`;
+  const sid = 'i-シャンプー', mid = 'i-ミルクティー', row = (id) => `#view .it[data-id="${id}"]`;
   ok((await page.textContent(`${row(sid)} [data-use]`)) === '使った' && (await page.textContent(`${row(sid)} .num`)) === '2' && (await page.textContent(`${row(mid)} [data-use]`)) === 'なくなった' && !(await page.$(`${row(mid)} .num`)), '9a 数える品は数と「使った」、数えない品は「なくなった」');
   await page.click(`${row(sid)} [data-use]`); ok((await one(page, sid)).qty === 1 && /少ない/.test(await page.textContent(row(sid))), '9 「使った」で1つ減る・少ないと出る');
   await page.waitForTimeout(SLOW); await page.click(`${row(sid)} [data-undo]`); await page.waitForTimeout(100); ok((await one(page, sid)).qty === 2, '10 元に戻る');
@@ -68,9 +68,9 @@ async function main(base) {
   await page.click(`${row(mid)} [data-undo]`); ok((await one(page, mid)).qty === 0, '11c 続けて2回触っても、元に戻らない');
   await page.waitForTimeout(SLOW); await page.click(`${row(mid)} [data-undo]`); await page.waitForTimeout(100); ok((await one(page, mid)).qty === 3, '12 元に戻すと3個に戻る');
   // 品のシート: 数の直接入力・3択
-  await sheet(page, mid, true); await page.fill('#f-q', '7'); await page.press('#f-q', 'Enter'); await page.waitForTimeout(100); ok((await one(page, mid)).qty === 7, '13 くわしくで数を直接入力');
+  await sheet(page, mid, true); ok(await page.isHidden('#f-q'), '13 数をかぞえない品には「いまの数」を出さない'); await page.click('#s-cnt'); ok(await page.isVisible('#f-q') && (await one(page, mid)).cnt === true, '13 「数をかぞえる」を1回押すと、数の欄が出る'); await page.fill('#f-q', '7'); await page.press('#f-q', 'Enter'); await page.waitForTimeout(100); ok((await one(page, mid)).qty === 7, '13 くわしくで数を直接入力');
   await page.click('#f-qm'); await page.click('#f-qp'); await page.click('#f-qp'); await page.waitForTimeout(100); ok((await one(page, mid)).qty === 8, '13a −/＋');
-  await page.click('[data-lv=low]'); await page.waitForTimeout(100); it = await one(page, mid);
+  await page.click('#s-cnt'); await page.click('[data-lv=low]'); await page.waitForTimeout(100); it = await one(page, mid);
   ok(it.qty === 1 && it.lv.s === 'low' && it.lv.q === 1 && (await page.isChecked('#s-want')), `13b 「少ない」は1個にして買い物に出る ${JSON.stringify(it.lv)}`);
   const la0 = JSON.stringify(it.lastAdd); await page.click('[data-lv=none]'); await page.waitForTimeout(100); ok((await one(page, mid)).qty === 0, '13c 「ない」');
   await page.click('[data-lv=ok]'); await page.waitForTimeout(100); it = await one(page, mid);
@@ -78,8 +78,9 @@ async function main(base) {
   for (const n of [0, 1, 8]) { await page.click('#s-undo'); await page.waitForTimeout(100); ok((await one(page, mid)).qty === n, `13e シートの「元に戻す」は、1操作ずつ戻る(${n})`); }
   await page.click('#s-cnt'); await page.waitForTimeout(100); ok((await one(page, mid)).cnt === true && (await page.textContent(`${row(mid)} [data-use]`)) === '使った', '13f 数をかぞえるにすると、ボタンが「使った」になる'); await page.click('#s-cnt');
   await page.selectOption('#f-l', '冷蔵庫'); await page.waitForTimeout(100); ok((await one(page, mid)).location === '冷蔵庫', '13g 置き場所を変える');
-  await page.fill('#f-n', 'ミルクティー改'); await page.click('#cx'); await shut(page); await page.waitForTimeout(100); ok((await one(page, mid)).name === 'ミルクティー改', '13h 名前を直して閉じるだけで保存される');
-  await sheet(page, mid, true); await page.fill('#f-n', 'ミルクティー'); await page.press('#f-n', 'Enter'); await page.fill('#f-q', '3'); await page.keyboard.press('Escape'); await shut(page); await page.waitForTimeout(100); ok((await one(page, mid)).qty === 3, '13i Escで閉じても、入力した数は保存される');
+  await page.click('#s-nm'); await page.fill('#f-n', 'ミルクティー改'); await page.click('#cx'); await shut(page); await page.waitForTimeout(100); ok((await one(page, mid)).name === 'ミルクティー改', '13h 名前を直して閉じるだけで保存される');
+  await sheet(page, mid, true); await page.click('#s-nm'); await page.fill('#f-n', 'ミルクティー'); await page.press('#f-n', 'Enter'); ok((await page.textContent('#s-nm')).includes('ミルクティー') && !(await page.textContent('#s-nm')).includes('改'), '13h2 見出しを押して、その場で名前を直せる'); await page.click('#s-cnt'); await page.fill('#f-q', '3'); await page.keyboard.press('Escape'); await shut(page); await page.waitForTimeout(100); ok((await one(page, mid)).qty === 3, '13i Escで閉じても、入力した数は保存される');
+  await page.click(`${row(mid)} [data-num]`); ok(await page.evaluate(() => document.activeElement.id === 'f-q'), '13i2 一覧の数字を押すと、シートの数の欄へ行く'); await page.click('#s-cnt'); await page.click('#cx'); await shut(page);
   await sheet(page, 'i-ハム'); ok(/予測/.test(await page.textContent('#s-exp')) && /箱に書いてある期限/.test(await page.textContent('#s-exp')), '13j シートでは予測と分かる');
   await page.click('#s-expb'); await page.fill('#x-e', iso(3)); await page.click('#exi [data-ok]'); await page.waitForTimeout(150); it = await one(page, 'i-ハム');
   ok(it.expiry === iso(3) && it.expirySrc === '手入力' && !it.expiryLevel && (await page.$$('#early .it')).length === 2, '13k 期限を手で入れると「早めに使うもの」に出る'); await page.click('#cx'); await shut(page);
@@ -92,7 +93,7 @@ async function main(base) {
   await page.fill('#q', 'ありません'); ok((await list(page)).length === 0 && /「ありません」は家にありません/.test(await page.textContent('#lst')), '16 該当なしは「ない」と出る');
   await page.click('#qx'); ok((await list(page)).length >= 4, '17 検索を消すと全部戻る');
   // 場所の絞り込み・いま無いもの
-  await page.click('#locs [data-l="洗面所"]'); ok((await list(page)).includes('シャンプー') && !(await list(page)).includes('食パン'), '18 場所で絞り込める');
+  await page.click('#locs [data-l="洗面所"]'); const inLoc = await page.$$eval('#lst .it .nm', (a) => a.map((e) => e.textContent)); ok(inLoc.includes('シャンプー') && !inLoc.includes('食パン'), '18 場所で絞り込める');
   await page.reload(); await page.waitForSelector('.it'); ok((await page.getAttribute('#locs [data-l=""]', 'aria-pressed')) === 'true' && (await list(page)).includes('食パン'), '18b 開き直すと「すべて」に戻る');
   await page.click(`${row(mid)} [data-use]`); await go(page, 'shop'); await go(page, 'stock');
   ok(!(await list(page)).includes('ミルクティー') && /いま無いもの 1品/.test(await page.textContent('#out summary')), '18c 画面を移ると「いま無いもの」に畳まれる');
